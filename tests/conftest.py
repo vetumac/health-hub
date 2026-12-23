@@ -1,0 +1,203 @@
+import base64
+import hashlib
+import io
+import json
+import re
+import time
+import zipfile
+from datetime import UTC, date, datetime, timedelta
+from urllib.parse import parse_qs, urlparse
+
+import httpx
+import pytest
+from cryptography.fernet import Fernet
+from starlette.testclient import TestClient
+
+from healthhub.app import create_app
+from healthhub.config import Config
+from healthhub.google import DRIVE_SCOPE
+
+CALLBACK = "https://claude.ai/api/mcp/auth_callback"
+FIRST_DAY = date(2024, 3, 1)
+
+
+def jwt(ttl=86_400):
+    part = base64.urlsafe_b64encode(json.dumps({"exp": time.time() + ttl}).encode()).rstrip(b"=").decode()
+    return f"h.{part}.s"
+
+
+class World:
+    """Поддельные Garmin и Google: отвечают в форме настоящих и помнят, о чём их просили."""
+
+    def __init__(self):
+        self.calls, self.status = [], {}
+        self.email, self.verified, self.scope = "owner@example.com", True, f"openid email {DRIVE_SCOPE}"
+        self.files, self.uploads = {}, {}
+        self.drive_ok = True
+        self.activity_count = 60
+
+    def handle(self, request):
+        url, path = request.url, request.url.path
+        self.calls.append((request.method, url.host, path, dict(url.params), dict(request.headers)))
+        for part, status in self.status.items():
+            if part in path:
+                return httpx.Response(status)
+        return self.garmin(request, path) if "garmin" in url.host else self.google(request, url, path)
+
+    def garmin(self, request, path):
+        if path.endswith("/personal-api-key/token"):
+            good = request.headers["authorization"].startswith("ApiKey good")
+            return httpx.Response(200, text=jwt()) if good else httpx.Response(401)
+        params, today = request.url.params, datetime.now(UTC).date()
+        if "dailysummaries" in path or "dailySleepSummaries" in path:
+            start, end = params["startDate"], params["endDate"]
+        elif m := re.search(r"/(\d{4}-\d\d-\d\d)/(\d{4}-\d\d-\d\d)$", path):
+            start, end = m.groups()
+        else:
+            start = end = params.get("date", str(today))
+        first, last = max(FIRST_DAY, date.fromisoformat(start)), min(today, date.fromisoformat(end))
+        days = [str(first + timedelta(days=i)) for i in range((last - first).days + 1)]
+        if "dailysummaries" in path:
+            return httpx.Response(200, json={"data": [
+                {"calendarDate": d, "calories": {
+                    "burnedResting": 900 if d == str(today) else 1800, "burnedActive": 500, "burnedTotal": 2300}}
+                for d in days]})  # fmt: skip
+        if "dailySleepSummaries" in path:
+            return httpx.Response(200, json=[{"calendarDate": d, "sleepTimeSeconds": 27000} for d in days])
+        if "/hrv/daily" in path:
+            return httpx.Response(200, json={"hrvSummaries": [{"calendarDate": d, "weeklyAvg": 50} for d in days]})
+        if "/weight/range" in path:
+            rows = [{"summaryDate": d, "latestWeight": {"weight": 80_000.0}} for d in days]
+            return httpx.Response(200, json={"dailyWeightSummaries": rows})
+        if "dailyHeartRate" in path:
+            return httpx.Response(200, json={"heartRateValues": [[1, 60]]})
+        if "search/activities" in path:
+            offset, limit = int(params["start"]), int(params["limit"])
+            rows = [{"activityId": 1000 + i, "startTimeLocal": f"{today - timedelta(days=i)} 08:00:00", "calories": 300,
+                     "activityType": {"typeKey": "running"}} for i in range(self.activity_count)]  # fmt: skip
+            return httpx.Response(200, json=rows[offset : offset + limit])
+        if "/files/activity/" in path:
+            if path.endswith("1003"):
+                return httpx.Response(404)
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w") as z:
+                z.writestr("a.fit", b"fit")
+            return httpx.Response(200, content=buffer.getvalue())
+        return httpx.Response(404)
+
+    def google(self, request, url, path):
+        if url.host == "oauth2.googleapis.com":
+            form = parse_qs(request.content.decode())
+            if form["grant_type"] == ["refresh_token"] and not self.drive_ok:
+                return httpx.Response(400, json={"error": "invalid_grant"})
+            return httpx.Response(200, json={"access_token": "ga", "refresh_token": "gr", "scope": self.scope})
+        if path.endswith("/userinfo"):
+            return httpx.Response(
+                200, json={"sub": f"sub-{self.email}", "email": self.email, "email_verified": self.verified}
+            )
+        file_id = path.rsplit("/", 1)[1]
+        if path.startswith("/upload/session/"):
+            self.files[file_id]["content"] = request.content
+            return httpx.Response(200, json={"id": file_id})
+        if path.startswith("/upload/"):
+            if request.method == "POST":
+                file_id = self.add(json.loads(request.content), "file")
+            return httpx.Response(200, headers={"location": f"https://www.googleapis.com/upload/session/{file_id}"})
+        if request.method == "POST":
+            body = json.loads(request.content)
+            return httpx.Response(200, json={"id": self.add(body, body["mimeType"])})
+        if request.method == "DELETE":
+            del self.files[file_id]
+            return httpx.Response(204)
+        if file_id == "files":
+            parent = url.params["q"].split("'")[1]
+            found = [{"id": i, "name": f["name"], "mimeType": f["mime"]} for i, f in self.files.items()
+                     if f["parent"] == parent]  # fmt: skip
+            return httpx.Response(200, json={"files": found})
+        if file_id in self.files:
+            return httpx.Response(200, json={"id": file_id, "trashed": False})
+        return httpx.Response(404)
+
+    def add(self, body, mime):
+        file_id = f"f{len(self.files) + 1}"
+        self.files[file_id] = {"name": body["name"], "mime": mime, "parent": (body.get("parents") or [None])[0]}
+        return file_id
+
+    def garmin_paths(self):
+        return [c[2] for c in self.calls if "garmin" in c[1]]
+
+
+class Hub:
+    def __init__(self, client, app, world, config):
+        self.client, self.app, self.world, self.config = client, app, world, config
+        self.db, self.sync = app.state.db, app.state.sync
+
+    def register(self, redirect=CALLBACK):
+        return self.client.post("/register", json={
+            "client_name": "Claude", "redirect_uris": [redirect], "token_endpoint_auth_method": "none",
+            "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
+        })  # fmt: skip
+
+    def begin(self, email):
+        """Дойти до страницы подтверждения и вернуть ответ Google-callback."""
+        self.world.email = email
+        self.client_id = self.register().json()["client_id"]
+        self.verifier = "v" * 64
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(self.verifier.encode()).digest()).rstrip(b"=").decode()
+        step = self.client.get("/authorize", params={
+            "client_id": self.client_id, "redirect_uri": CALLBACK, "response_type": "code", "state": "st",
+            "code_challenge": challenge, "code_challenge_method": "S256", "resource": self.config.mcp_url,
+        })  # fmt: skip
+        assert step.status_code == 302, step.text
+        google = self.client.get(step.headers["location"])
+        self.login = parse_qs(urlparse(google.headers["location"]).query)["state"][0]
+        return self.client.get("/google/callback", params={"state": self.login, "code": "gc"})
+
+    def finish(self, **form):
+        return self.client.post("/finish", data={"id": self.login, "timezone": "UTC", **form})
+
+    def token(self, code):
+        return self.client.post("/token", data={
+            "grant_type": "authorization_code", "code": code, "redirect_uri": CALLBACK,
+            "client_id": self.client_id, "code_verifier": self.verifier,
+        })  # fmt: skip
+
+    def connect(self, email="owner@example.com", key="good-key"):
+        assert self.begin(email).status_code == 200
+        done = self.finish(action="key" if key else "skip", key=key or "")
+        assert done.status_code == 303, done.text
+        code = parse_qs(urlparse(done.headers["location"]).query)["code"][0]
+        return self.token(code).json()
+
+    def rpc(self, access, method, params=None):
+        return self.client.post("/mcp", headers={
+            "Authorization": f"Bearer {access}", "Accept": "application/json, text/event-stream",
+            "MCP-Protocol-Version": "2025-06-18",
+        }, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}})  # fmt: skip
+
+    def call(self, access, tool, **arguments):
+        response = self.rpc(access, "tools/call", {"name": tool, "arguments": arguments})
+        assert response.status_code == 200, response.text
+        result = response.json()["result"]
+        if result.get("isError"):
+            raise AssertionError(result["content"][0]["text"])
+        return json.loads(result["content"][0]["text"])
+
+    def user(self, email="owner@example.com"):
+        return self.db.one("SELECT * FROM users WHERE email = ?", email)
+
+    def run(self, coroutine_fn, *args):
+        return self.client.portal.call(coroutine_fn, *args)
+
+
+@pytest.fixture
+def world():
+    return World()
+
+
+@pytest.fixture
+def hub(tmp_path, world):
+    config = Config("https://hub.test", "owner@example.com", "gid", "gsecret", Fernet.generate_key().decode(), tmp_path)
+    app = create_app(config, httpx.AsyncClient(transport=httpx.MockTransport(world.handle)), background=False)
+    with TestClient(app, base_url="https://hub.test", follow_redirects=False) as client:
+        yield Hub(client, app, world, config)

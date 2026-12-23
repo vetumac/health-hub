@@ -1,0 +1,176 @@
+"""SQLite: одна база на сервер, данные людей разделены по user_id."""
+
+import json
+import sqlite3
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+from cryptography.fernet import Fernet
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  google_sub TEXT NOT NULL UNIQUE,
+  email TEXT NOT NULL,
+  timezone TEXT NOT NULL,
+  google_refresh TEXT,
+  drive_folder TEXT,
+  drive_fit_folder TEXT,
+  garmin_key TEXT,
+  garmin_token TEXT,
+  garmin_token_exp REAL NOT NULL DEFAULT 0,
+  garmin_error TEXT,
+  garmin_retry_at REAL NOT NULL DEFAULT 0,
+  history_retry_at REAL NOT NULL DEFAULT 0,
+  garmin_budget INTEGER NOT NULL,
+  budget_day TEXT,
+  budget_used INTEGER NOT NULL DEFAULT 0,
+  last_sync_at REAL NOT NULL DEFAULT 0,
+  last_detail_slot TEXT,
+  last_backup_day TEXT,
+  last_backup_at REAL,
+  backup_error TEXT,
+  backup_retry_at REAL NOT NULL DEFAULT 0,
+  created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS invites (email TEXT PRIMARY KEY, created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS oauth_clients (id TEXT PRIMARY KEY, payload TEXT NOT NULL, created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS oauth_grants (
+  hash TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+  payload TEXT NOT NULL,
+  expires_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS targets (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  from_day TEXT NOT NULL,
+  kcal_delta REAL NOT NULL,
+  protein_g REAL,
+  fat_g REAL,
+  carbs_g REAL,
+  active_factor REAL NOT NULL,
+  PRIMARY KEY (user_id, from_day)
+);
+CREATE TABLE IF NOT EXISTS meals (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  request_id TEXT NOT NULL,
+  eaten_at TEXT NOT NULL,
+  day TEXT NOT NULL,
+  name TEXT NOT NULL,
+  kcal REAL NOT NULL,
+  protein_g REAL NOT NULL,
+  fat_g REAL NOT NULL,
+  carbs_g REAL NOT NULL,
+  alcohol_g REAL NOT NULL DEFAULT 0,
+  nutrients TEXT NOT NULL DEFAULT '{}',
+  items TEXT NOT NULL DEFAULT '[]',
+  source TEXT NOT NULL,
+  confidence TEXT NOT NULL,
+  note TEXT,
+  updated_at REAL NOT NULL,
+  UNIQUE (user_id, request_id)
+);
+CREATE INDEX IF NOT EXISTS meals_day ON meals (user_id, day);
+CREATE TABLE IF NOT EXISTS garmin_daily (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  day TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  fetched_at REAL NOT NULL,
+  PRIMARY KEY (user_id, kind, day)
+);
+CREATE TABLE IF NOT EXISTS activities (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  id INTEGER NOT NULL,
+  day TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  fit_state TEXT NOT NULL DEFAULT 'pending',
+  fit_drive_id TEXT,
+  PRIMARY KEY (user_id, id)
+);
+CREATE INDEX IF NOT EXISTS activities_day ON activities (user_id, day);
+CREATE TABLE IF NOT EXISTS history (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  stream TEXT NOT NULL,
+  cursor TEXT NOT NULL,
+  empty_days INTEGER NOT NULL DEFAULT 0,
+  done INTEGER NOT NULL DEFAULT 0,
+  error TEXT,
+  retry_at REAL NOT NULL DEFAULT 0,
+  PRIMARY KEY (user_id, stream)
+);
+"""
+
+
+class Database:
+    def __init__(self, path: Path | str, encryption_key: str):
+        self._fernet = Fernet(encryption_key)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._conn.executescript(SCHEMA)
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def encrypt(self, value: str) -> str:
+        return self._fernet.encrypt(value.encode()).decode()
+
+    def decrypt(self, value: str) -> str:
+        return self._fernet.decrypt(value.encode()).decode()
+
+    def run(self, sql: str, *args: Any) -> int:
+        """Выполнить запись и вернуть число изменённых строк."""
+        with self._lock:
+            return self._conn.execute(sql, args).rowcount
+
+    def one(self, sql: str, *args: Any) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(sql, args).fetchone()
+        return dict(row) if row else None
+
+    def all(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(sql, args).fetchall()]
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            self._conn.execute("COMMIT")
+
+    def user(self, user_id: str) -> dict[str, Any] | None:
+        return self.one("SELECT * FROM users WHERE id = ?", user_id)
+
+    def update_user(self, user_id: str, **fields: Any) -> None:
+        # Имена колонок приходят только из кода, не от пользователя.
+        assignments = ", ".join(f"{name} = ?" for name in fields)
+        self.run(f"UPDATE users SET {assignments} WHERE id = ?", *fields.values(), user_id)
+
+    def put_daily(self, user_id: str, kind: str, day: str, payload: Any) -> None:
+        self.run(
+            "INSERT INTO garmin_daily VALUES (?, ?, ?, ?, ?) ON CONFLICT (user_id, kind, day) "
+            "DO UPDATE SET payload = excluded.payload, fetched_at = excluded.fetched_at",
+            user_id, kind, day, json.dumps(payload, ensure_ascii=False), time.time(),
+        )  # fmt: skip
+
+    def daily(self, user_id: str, kind: str, start: str, end: str) -> dict[str, dict[str, Any]]:
+        rows = self.all(
+            "SELECT day, payload FROM garmin_daily WHERE user_id = ? AND kind = ? AND day BETWEEN ? AND ? "
+            "ORDER BY day",
+            user_id, kind, start, end,
+        )  # fmt: skip
+        return {r["day"]: json.loads(r["payload"]) for r in rows}

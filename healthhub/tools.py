@@ -1,0 +1,349 @@
+"""Инструменты MCP, которые видит Claude."""
+
+import json
+import time
+from datetime import UTC, date, datetime
+from typing import Annotated, Any, Literal
+from zoneinfo import available_timezones
+
+from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+from pydantic import Field
+
+from . import backup, balance, nutrition
+from .auth import LINK_TTL, Auth
+from .config import Config
+from .db import Database
+from .garmin import GarminError
+from .google import GoogleError
+from .sync import Sync
+
+INSTRUCTIONS = """\
+Health Hub хранит данные Garmin и дневник питания одного человека и считает баланс калорий.
+
+Еда. Сервер не распознаёт блюда: это делаешь ты. По фото или описанию определи продукты и вес порций, \
+посчитай калории, белки, жиры, углеводы и, если можешь, микроэлементы. Если неясность сильно меняет итог \
+(масло, соус, размер порции), задай один короткий вопрос. Покажи расчёт и вызови log_meal. \
+Неизвестные вещества пропускай, нули вместо них не ставь. Для повторного блюда сначала вызови find_meals.
+
+Баланс. Числа об остатке, дефиците и избытке бери из get_day_balance и get_period_summary, сам их не считай. \
+Тренировки уже входят в активные калории дня, не прибавляй их отдельно. Если в ответе есть problem или \
+garmin_updated_at давний, скажи об этом.
+
+Подключение. Ключ Garmin нельзя принимать в чате: вызови connect_garmin и дай человеку ссылку.
+"""
+
+READ = ToolAnnotations(read_only_hint=True, open_world_hint=False)
+WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
+REMOVE = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False)
+
+Day = Annotated[date, Field(description="Дата ГГГГ-ММ-ДД")]
+Source = Literal["photo", "description", "weighed", "label"]
+Confidence = Literal["low", "medium", "high"]
+Kind = Literal["summary", "sleep", "hrv", "weight", "heart_rate"]
+SLEEP_FIELDS = (
+    "sleepTimeSeconds", "napTimeSeconds", "deepSleepSeconds", "lightSleepSeconds", "remSleepSeconds",
+    "awakeSleepSeconds", "sleepStartTimestampLocal", "sleepEndTimestampLocal", "averageRespirationValue",
+    "lowestRespirationValue", "highestRespirationValue", "averageSpO2Value", "lowestSpO2Value",
+    "avgSleepStress", "avgHeartRate", "awakeCount", "sleepScores",
+)  # fmt: skip
+ACTIVITY_FIELDS = (
+    "activityId", "activityName", "startTimeLocal", "distance", "duration", "movingDuration", "calories",
+    "bmrCalories", "averageHR", "maxHR", "averageSpeed", "elevationGain", "avgPower", "steps",
+    "aerobicTrainingEffect", "anaerobicTrainingEffect", "vO2MaxValue",
+)  # fmt: skip
+
+
+def iso(moment: float | None) -> str | None:
+    return datetime.fromtimestamp(moment, UTC).isoformat(timespec="minutes") if moment else None
+
+
+def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Sync) -> None:
+    def me() -> dict[str, Any]:
+        token = get_access_token()
+        user = db.user(token.subject) if token and token.subject else None
+        if user is None:
+            raise ToolError("Нужно войти заново")
+        return user
+
+    def day_result(user: dict[str, Any], day: date) -> dict[str, Any]:
+        return {**balance.day_balance(db, user, day), "garmin_updated_at": iso(user["last_sync_at"])}
+
+    def check_range(start: date, end: date, limit: int) -> None:
+        if not 0 <= (end - start).days < limit:
+            raise ToolError(f"Период должен быть от 1 до {limit} дней")
+
+    @mcp.tool(annotations=WRITE)
+    def log_meal(
+        request_id: Annotated[str, Field(description="Новый случайный код. При повторе того же вызова — прежний")],
+        name: Annotated[str, Field(description="Название блюда")],
+        eaten_at: Annotated[str, Field(description="Когда съедено, ISO 8601. Без пояса — местное время человека")],
+        kcal: float,
+        protein_g: float,
+        fat_g: float,
+        carbs_g: float,
+        source: Annotated[Source, Field(description="Откуда вес: фото, описание, кухонные весы, этикетка")],
+        confidence: Annotated[Confidence, Field(description="Насколько точна оценка")],
+        alcohol_g: float = 0,
+        items: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description="Состав: name, grams и по желанию kcal, protein_g, fat_g, carbs_g"),
+        ] = None,
+        nutrients: Annotated[
+            dict[str, float] | None,
+            Field(description=f"Только известные вещества. Поля: {', '.join(nutrition.NUTRIENTS)}"),
+        ] = None,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        """Записать приём пищи с уже посчитанными калориями и БЖУ и получить остаток на день.
+
+        Продукты, вес порций, калории и БЖУ определи сам по фото или описанию. Если неясность сильно меняет
+        итог (масло, соус, размер порции), сначала задай один вопрос. Числа относятся ко всей съеденной порции.
+        Сервер отклонит запись, если калории не сходятся с белками × 4 + углеводами × 4 + жирами × 9 +
+        алкоголем × 7. Чего не знаешь о витаминах и минералах — не указывай.
+        """
+        user = me()
+        meal = dict(name=name, eaten_at=eaten_at, kcal=kcal, protein_g=protein_g, fat_g=fat_g, carbs_g=carbs_g,
+                    alcohol_g=alcohol_g, source=source, confidence=confidence, items=items,
+                    nutrients=nutrients, note=note)  # fmt: skip
+        try:
+            saved, created = nutrition.log(db, user, request_id, meal)
+        except nutrition.InvalidMeal as e:
+            raise ToolError(str(e)) from e
+        return {"meal": saved, "already_saved": not created,
+                "day": day_result(user, date.fromisoformat(saved["day"]))}  # fmt: skip
+
+    @mcp.tool(annotations=WRITE)
+    def update_meal(
+        meal_id: str,
+        name: str | None = None,
+        eaten_at: str | None = None,
+        kcal: float | None = None,
+        protein_g: float | None = None,
+        fat_g: float | None = None,
+        carbs_g: float | None = None,
+        alcohol_g: float | None = None,
+        source: Source | None = None,
+        confidence: Confidence | None = None,
+        items: list[dict[str, Any]] | None = None,
+        nutrients: dict[str, float] | None = None,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        """Исправить запись о еде. Передай только то, что меняется; items и nutrients заменяются целиком."""
+        user = me()
+        given = dict(name=name, eaten_at=eaten_at, kcal=kcal, protein_g=protein_g, fat_g=fat_g, carbs_g=carbs_g,
+                     alcohol_g=alcohol_g, source=source, confidence=confidence, items=items,
+                     nutrients=nutrients, note=note)  # fmt: skip
+        try:
+            saved = nutrition.update(db, user, meal_id, {k: v for k, v in given.items() if v is not None})
+        except nutrition.InvalidMeal as e:
+            raise ToolError(str(e)) from e
+        return {"meal": saved, "day": day_result(user, date.fromisoformat(saved["day"]))}
+
+    @mcp.tool(annotations=REMOVE)
+    def delete_meal(meal_id: str) -> dict[str, Any]:
+        """Удалить запись о еде."""
+        user = me()
+        try:
+            gone = nutrition.delete(db, user["id"], meal_id)
+        except nutrition.InvalidMeal as e:
+            raise ToolError(str(e)) from e
+        return {"deleted": gone, "day": day_result(user, date.fromisoformat(gone["day"]))}
+
+    @mcp.tool(annotations=READ)
+    def find_meals(
+        query: Annotated[str, Field(description="Слова из названия или состава. Пусто — последние записи")] = "",
+        limit: Annotated[int, Field(ge=1, le=50)] = 10,
+    ) -> dict[str, Any]:
+        """Найти прошлые записи о еде, например чтобы записать привычное блюдо ещё раз."""
+        return {"meals": nutrition.find(db, me()["id"], query, limit)}
+
+    @mcp.tool(annotations=READ)
+    def get_day_balance(
+        day: Annotated[date | None, Field(description="Дата ГГГГ-ММ-ДД. Пусто — сегодня")] = None,
+    ) -> dict[str, Any]:
+        """Сколько ещё можно съесть сегодня (калории и БЖУ) или итог прошедшего дня: дефицит или избыток."""
+        user = me()
+        return day_result(user, day or balance.today(user))
+
+    @mcp.tool(annotations=READ)
+    def get_period_summary(start: Day, end: Day) -> dict[str, Any]:
+        """Баланс, питание и вес за период до 180 дней. Сегодняшний незаконченный день не учитывается.
+
+        active_factor_estimate показывает, какой коэффициент к активным калориям следует из веса и дневника.
+        Предложи его человеку, а менять через set_targets можно только с его согласия.
+        """
+        check_range(start, end, 180)
+        user = me()
+        if start >= balance.today(user):
+            raise ToolError("В периоде нет ни одного законченного дня")
+        return balance.period(db, user, start, end)
+
+    @mcp.tool(annotations=READ)
+    def get_health_data(kind: Kind, start: Day, end: Day) -> dict[str, Any]:
+        """Данные Garmin по дням.
+
+        summary — шаги, калории, пульс, стресс, Body Battery, вода, дыхание, кислород; sleep — сон;
+        hrv — вариабельность пульса; weight — вес; heart_rate — ряд пульса за день (не больше 3 дней).
+        """
+        check_range(start, end, 3 if kind == "heart_rate" else 92)
+        user = me()
+        rows = db.daily(user["id"], kind, str(start), str(end))
+        if kind == "sleep":
+            rows = {d: {k: p[k] for k in SLEEP_FIELDS if p.get(k) is not None} for d, p in rows.items()}
+        elif kind == "weight":
+            kilos = balance.weights(db, user["id"], str(start), str(end))
+            rows = {d: {"weight_kg": kilos.get(d), "latest": p.get("latestWeight")} for d, p in rows.items()}
+        return {"kind": kind, "days": rows, "garmin_updated_at": iso(user["last_sync_at"])}
+
+    @mcp.tool(annotations=READ)
+    def get_activities(
+        start: Day,
+        end: Day,
+        activity_id: Annotated[int | None, Field(description="Одна тренировка со всеми полями")] = None,
+    ) -> dict[str, Any]:
+        """Тренировки за период до 366 дней. Их калории уже входят в активные калории дня."""
+        user = me()
+        if activity_id is not None:
+            row = db.one("SELECT payload FROM activities WHERE user_id = ? AND id = ?", user["id"], activity_id)
+            if row is None:
+                raise ToolError("Такой тренировки нет")
+            return {"activity": json.loads(row["payload"])}
+        check_range(start, end, 366)
+        out = []
+        for row in db.all("SELECT payload FROM activities WHERE user_id = ? AND day BETWEEN ? AND ? "
+                          "ORDER BY day DESC LIMIT 200", user["id"], str(start), str(end)):  # fmt: skip
+            full = json.loads(row["payload"])
+            brief = {k: full[k] for k in ACTIVITY_FIELDS if full.get(k) is not None}
+            out.append({"type": (full.get("activityType") or {}).get("typeKey"), **brief})
+        return {"activities": out, "limited_to_200": len(out) == 200}
+
+    @mcp.tool(annotations=WRITE)
+    def set_targets(
+        kcal_delta: Annotated[
+            float | None,
+            Field(
+                ge=-1500,
+                le=1500,
+                description="Цель к расходу: -400 — дефицит 400 ккал, 300 — профицит, 0 — вес",
+            ),
+        ] = None,
+        protein_g: Annotated[float | None, Field(ge=0, le=500)] = None,
+        fat_g: Annotated[float | None, Field(ge=0, le=400)] = None,
+        carbs_g: Annotated[
+            float | None, Field(ge=0, le=1000, description="Пусто — углеводы забирают остаток калорий")
+        ] = None,
+        carbs_from_remaining: Annotated[bool, Field(description="Убрать цель по углеводам")] = False,
+        active_factor: Annotated[
+            float | None, Field(ge=0, le=1.5, description="Доля активных калорий Garmin, которой верим")
+        ] = None,
+        timezone: Annotated[str | None, Field(description="Часовой пояс, например Europe/Madrid")] = None,
+    ) -> dict[str, Any]:
+        """Настроить дефицит или профицит, БЖУ, поправку и часовой пояс. Действует с сегодняшнего дня.
+
+        Передай только то, что меняется. Прошлые дни считаются по прежним целям.
+        """
+        user = me()
+        if timezone is not None:
+            if timezone not in available_timezones():
+                raise ToolError("Неизвестный часовой пояс")
+            db.update_user(user["id"], timezone=timezone)
+            user["timezone"] = timezone
+        day = str(balance.today(user))
+        current = balance.target_for(db, user["id"], day)
+        given = dict(kcal_delta=kcal_delta, protein_g=protein_g, fat_g=fat_g, carbs_g=carbs_g,
+                     active_factor=active_factor)  # fmt: skip
+        changes = {k: v for k, v in given.items() if v is not None}
+        if carbs_from_remaining:
+            changes["carbs_g"] = None
+        if changes:
+            new = {**{k: current[k] for k in balance.DEFAULT_TARGET}, **changes}
+            db.run("INSERT OR REPLACE INTO targets (user_id, from_day, kcal_delta, protein_g, fat_g, carbs_g, "
+                   "active_factor) VALUES (?, ?, ?, ?, ?, ?, ?)", user["id"], day, new["kcal_delta"],
+                   new["protein_g"], new["fat_g"], new["carbs_g"], new["active_factor"])  # fmt: skip
+        return {"target": balance.target_for(db, user["id"], day), "timezone": user["timezone"],
+                "day": day_result(user, date.fromisoformat(day))}  # fmt: skip
+
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=True))
+    async def sync_now() -> dict[str, Any]:
+        """Забрать из Garmin свежую сводку и тренировки. Не чаще раза в 10 минут."""
+        user = me()
+        if time.time() - user["last_sync_at"] < 600:
+            note = "Данные обновлялись меньше 10 минут назад"
+        else:
+            try:
+                await sync.refresh(user["id"], with_activities=True)
+            except GarminError as e:
+                raise ToolError(str(e)) from e
+            note = "Обновлено"
+        user = me()
+        return {"note": note, "day": day_result(user, balance.today(user))}
+
+    @mcp.tool(annotations=READ)
+    def connection_status() -> dict[str, Any]:
+        """Состояние Garmin, загрузки истории и копий на Google Диск."""
+        user = me()
+        return {
+            "email": user["email"], "timezone": user["timezone"],
+            "garmin": {"connected": bool(user["garmin_key"]), "updated_at": iso(user["last_sync_at"]),
+                       "error": user["garmin_error"], "requests_left_today": sync.garmin.remaining(user["id"])},
+            "history": sync.history_status(user["id"]),
+            "backup": {"drive_connected": bool(user["google_refresh"]), "last_at": iso(user["last_backup_at"]),
+                       "error": user["backup_error"]},
+        }  # fmt: skip
+
+    @mcp.tool(annotations=WRITE)
+    def connect_garmin() -> dict[str, Any]:
+        """Дать одноразовую ссылку, по которой человек подключит Garmin или заменит истёкший ключ.
+
+        Не проси прислать ключ в чат.
+        """
+        link = auth.put("garmin_link", {}, LINK_TTL, me()["id"])
+        return {"url": f"{config.public_url}/garmin?id={link}", "valid_minutes": LINK_TTL // 60}
+
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=True))
+    async def backup_now() -> dict[str, Any]:
+        """Сохранить копию всех данных на Google Диск человека сейчас. Ночью это происходит само."""
+        user_id = me()["id"]
+        try:
+            async with sync.locks[user_id]:
+                return await backup.run(db, sync.google, sync.data_dir, user_id)
+        except GoogleError as e:
+            raise ToolError(str(e)) from e
+
+    @mcp.tool(annotations=REMOVE)
+    def manage_access(action: Literal["list", "add", "remove"], email: str | None = None) -> dict[str, Any]:
+        """Кому можно пользоваться сервером. Доступно только владельцу.
+
+        remove закрывает человеку доступ, но не удаляет его данные.
+        """
+        if me()["email"] != config.owner_email:
+            raise ToolError("Это может только владелец сервера")
+        if action != "list":
+            address = (email or "").strip().lower()
+            if address.count("@") != 1 or len(address) > 254:
+                raise ToolError("Нужен адрес Google-аккаунта")
+            if action == "add":
+                db.run("INSERT OR IGNORE INTO invites VALUES (?, ?)", address, time.time())
+            else:
+                db.run("DELETE FROM invites WHERE email = ?", address)
+        rows = db.all("SELECT email FROM invites ORDER BY email")
+        return {"owner": config.owner_email, "invited": [r["email"] for r in rows]}
+
+    @mcp.tool(annotations=REMOVE)
+    async def delete_my_data(
+        confirm_email: Annotated[str, Field(description="Адрес, который человек сам написал для подтверждения")],
+    ) -> dict[str, Any]:
+        """Безвозвратно удалить с сервера все данные человека и отключить Garmin. Копии на его Диске останутся.
+
+        Вызывай только после прямой просьбы и подтверждения.
+        """
+        user = me()
+        if confirm_email.strip().lower() != user["email"]:
+            raise ToolError("Адрес не совпадает с аккаунтом")
+        async with sync.locks[user["id"]]:
+            db.run("DELETE FROM users WHERE id = ?", user["id"])
+            sync.remove_files(user["id"])
+        return {"deleted": True}
