@@ -123,7 +123,7 @@ rollback() {
   echo "ОБНОВЛЕНИЕ НЕ УДАЛОСЬ, работает прежняя версия ${old:0:7}, данные на месте"
 }
 
-# shellcheck disable=SC2329  # вызывается через trap
+# shellcheck disable=SC2317,SC2329  # вызывается через trap
 finish() {
   local code=$?
   trap - EXIT
