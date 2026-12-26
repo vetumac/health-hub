@@ -10,6 +10,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
+from . import pages
 from .auth import LOGIN_TTL, Auth
 from .config import Config
 from .db import Database
@@ -26,7 +27,8 @@ font-weight:600;margin:20px 0 6px}input[type=password]{width:100%;box-sizing:bor
 border:1px solid #8888;border-radius:8px}button{width:100%;padding:12px;margin-top:16px;font:inherit;
 font-weight:600;border:0;border-radius:8px;background:#1d5fd1;color:#fff;cursor:pointer}
 h2{font-size:18px;margin:28px 0 0}summary{cursor:pointer;padding:12px;margin-top:16px;border:1px solid #8888;
-border-radius:8px;text-align:center;font-weight:600}.error{border-left:4px solid #c62828;
+border-radius:8px;text-align:center;font-weight:600}ul{padding-left:20px}li{margin:6px 0}
+.error{border-left:4px solid #c62828;
 padding:4px 12px}small{opacity:.75}
 """
 
@@ -39,6 +41,9 @@ class Web:
 
     def routes(self) -> list[Route]:
         return [
+            Route("/", self.home),
+            Route("/privacy", self.privacy),
+            Route("/terms", self.terms),
             Route("/healthz", self.health),
             Route("/login", self.login),
             Route("/google/callback", self.callback),
@@ -71,6 +76,17 @@ class Web:
     async def health(self, request: Request) -> Response:
         self.db.one("SELECT 1")
         return JSONResponse({"status": "ok"})
+
+    # --- открытые страницы, адреса которых указаны в настройках Google ---
+
+    async def home(self, request: Request) -> Response:
+        return self.page("Health Hub", pages.HOME)
+
+    async def privacy(self, request: Request) -> Response:
+        return self.page("Политика конфиденциальности Health Hub", pages.PRIVACY + pages.LINKS)
+
+    async def terms(self, request: Request) -> Response:
+        return self.page("Условия использования Health Hub", pages.TERMS + pages.LINKS)
 
     # --- вход ---
 
@@ -124,6 +140,7 @@ class Web:
             f"<p>Приложение <b>{html.escape(data['client_name'][:80])}</b> ({html.escape(host)}) сможет читать "
             "ваши данные о здоровье и вести дневник питания.</p>"
         )
+        body += '<p><small><a href="/privacy" target="_blank">Как Health Hub хранит данные</a></small></p>'
         if not user["google_refresh"]:
             body += (
                 '<p class="error">Доступ к Google Диску не выдан, поэтому копии сохраняться не будут. '

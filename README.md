@@ -18,7 +18,8 @@ MCP-сервер для Claude. Он собирает данные Garmin, ве�
 
 1. **Google.** В [Google Cloud](https://console.cloud.google.com/) создайте проект и включите Google Drive API.
    - Экран согласия: тип External, доступы `openid`, `email`, `drive.file`.
-   - Переведите приложение в статус **In production**. В статусе Testing доступ к Диску пропадает через 7 дней.
+   - Branding: домен в Authorized domains, главная `https://ВАШ_ДОМЕН/`, политика `https://ВАШ_ДОМЕН/privacy`, условия `https://ВАШ_ДОМЕН/terms`. Эти страницы сервер показывает без входа.
+   - Когда сервер запущен и страницы открываются, переведите приложение в статус **In production** (Audience → Publish app). В статусе Testing доступ к Диску пропадает через 7 дней.
    - Создайте OAuth client ID типа Web application с адресом возврата `https://ВАШ_ДОМЕН/google/callback`.
 2. **Настройки.**
    ```sh
@@ -45,6 +46,8 @@ cd /opt/health-hub && git pull && bash deploy/update.sh
 ```
 
 Данные и настройки сохраняются. После первого раза достаточно команды `hh-update`.
+
+Тексты политики и условий лежат в [healthhub/pages.py](healthhub/pages.py). Прочитайте их перед публикацией: вы отвечаете за них как владелец.
 
 ## Как считается остаток
 
