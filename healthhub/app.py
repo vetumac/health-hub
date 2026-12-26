@@ -11,6 +11,8 @@ from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, Re
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
+from starlette.middleware.cors import CORSMiddleware
+from starlette.routing import Route
 
 from . import tools
 from .auth import SCOPE, Auth
@@ -53,9 +55,14 @@ def create_app(config: Config, http: httpx.AsyncClient | None = None, *, backgro
         json_response=True,
         transport_security=TransportSecuritySettings(
             allowed_hosts=[config.host],
-            allowed_origins=[config.public_url, "https://claude.ai", "https://claude.com"],
+            # Подключаться можно с любого сайта: без токена /mcp не отвечает, а cookie он не читает.
+            validate_origin=False,
         ),
     )
+    for route in app.router.routes:
+        if isinstance(route, Route) and route.path == "/mcp":
+            route.app = CORSMiddleware(route.app, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
+                                       expose_headers=["WWW-Authenticate", "Mcp-Session-Id"])  # fmt: skip
     app.router.routes.extend(Web(config, db, auth, google, garmin, sync).routes())
     app.state.db, app.state.auth, app.state.sync = db, auth, sync
 

@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import html
 import io
 import json
 import re
@@ -132,20 +133,22 @@ class Hub:
         self.client, self.app, self.world, self.config = client, app, world, config
         self.db, self.sync = app.state.db, app.state.sync
 
-    def register(self, redirect=CALLBACK):
+    def register(self, *redirects, auth="none", name="Claude"):
         return self.client.post("/register", json={
-            "client_name": "Claude", "redirect_uris": [redirect], "token_endpoint_auth_method": "none",
+            "client_name": name, "redirect_uris": redirects or [CALLBACK], "token_endpoint_auth_method": auth,
             "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
         })  # fmt: skip
 
-    def begin(self, email):
+    def begin(self, email, *redirects, **client):
         """Дойти до страницы подтверждения и вернуть ответ Google-callback."""
         self.world.email = email
-        self.client_id = self.register().json()["client_id"]
+        app = self.register(*redirects, **client).json()
+        self.client_id, self.secret = app["client_id"], app.get("client_secret")
+        self.redirect = redirects[0] if redirects else CALLBACK
         self.verifier = "v" * 64
         challenge = base64.urlsafe_b64encode(hashlib.sha256(self.verifier.encode()).digest()).rstrip(b"=").decode()
         step = self.client.get("/authorize", params={
-            "client_id": self.client_id, "redirect_uri": CALLBACK, "response_type": "code", "state": "st",
+            "client_id": self.client_id, "redirect_uri": self.redirect, "response_type": "code", "state": "st",
             "code_challenge": challenge, "code_challenge_method": "S256", "resource": self.config.mcp_url,
         })  # fmt: skip
         assert step.status_code == 302, step.text
@@ -158,15 +161,28 @@ class Hub:
 
     def token(self, code):
         return self.client.post("/token", data={
-            "grant_type": "authorization_code", "code": code, "redirect_uri": CALLBACK,
-            "client_id": self.client_id, "code_verifier": self.verifier,
+            "grant_type": "authorization_code", "code": code, "redirect_uri": self.redirect,
+            "client_id": self.client_id, "code_verifier": self.verifier, **self.secret_field(),
         })  # fmt: skip
 
-    def connect(self, email="owner@example.com", key="good-key"):
-        assert self.begin(email).status_code == 200
+    def refresh(self, token):
+        return self.client.post("/token", data={
+            "grant_type": "refresh_token", "refresh_token": token, "client_id": self.client_id, **self.secret_field(),
+        })  # fmt: skip
+
+    def secret_field(self):
+        return {"client_secret": self.secret} if self.secret else {}
+
+    @staticmethod
+    def target(done):
+        """Адрес, на который страница после подтверждения уводит браузер."""
+        return html.unescape(re.search(r'http-equiv="refresh" content="0;url=([^"]+)"', done.text)[1])
+
+    def connect(self, email="owner@example.com", key="good-key", redirects=(), **client):
+        assert self.begin(email, *redirects, **client).status_code == 200
         done = self.finish(action="key" if key else "skip", key=key or "")
-        assert done.status_code == 303, done.text
-        code = parse_qs(urlparse(done.headers["location"]).query)["code"][0]
+        assert done.status_code == 200, done.text
+        code = parse_qs(urlparse(self.target(done)).query)["code"][0]
         return self.token(code).json()
 
     def rpc(self, access, method, params=None):

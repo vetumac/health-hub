@@ -1,15 +1,18 @@
-"""Вход: Claude → этот сервер → Google → (ключ Garmin) → обратно в Claude.
+"""Вход: приложение → этот сервер → Google → (ключ Garmin) → обратно в приложение.
 
-Для Claude сервер сам выдаёт токены OAuth, а личность человека подтверждает Google.
+Подключиться может любое приложение с MCP, а войти — только приглашённый человек. Для приложения сервер сам
+выдаёт токены OAuth, а личность человека подтверждает Google.
 """
 
 import base64
 import hashlib
 import json
+import logging
 import secrets
 import time
 import uuid
-from typing import Any
+from typing import Any, NamedTuple
+from urllib.parse import urlsplit
 
 from mcp.server.auth.provider import (
     AccessToken,
@@ -28,11 +31,61 @@ from .db import Database
 
 SCOPE = "health"
 LOGIN_TTL, CODE_TTL, ACCESS_TTL, REFRESH_TTL, LINK_TTL = 1200, 300, 3600, 90 * 86_400, 900
-MAX_CLIENTS = 500
+MAX_CLIENTS, MAX_REDIRECTS = 500, 20
+LOOPBACK = ("localhost", "127.0.0.1", "::1")
+# Схемы, которые открывают не приложение, а содержимое самого адреса или файл.
+UNSAFE_SCHEMES = ("javascript", "vbscript", "data", "blob", "file", "filesystem", "about", "view-source", "ws", "wss",
+                  "ftp", "intent")  # fmt: skip
+# Адреса возврата известных чатов. Остальным доступ тоже открыт, но с предупреждением на странице входа.
+KNOWN_APPS = (
+    ("https://claude.ai/api/mcp/auth_callback", "Claude"),
+    ("https://claude.com/api/mcp/auth_callback", "Claude"),
+    ("https://chatgpt.com/connector/oauth/", "ChatGPT"),
+    ("https://chatgpt.com/connector_platform_oauth_redirect", "ChatGPT"),
+    # Gemini регистрирует сразу шесть адресов: три сервера Google, на каждом два пути.
+    *(
+        (f"https://oauth-redirect{host}.googleusercontent.com/{kind}/user_bound_custom-mcp-", "Gemini")
+        for host in ("", "-sandbox", "-test")
+        for kind in ("r", "a")
+    ),
+)
+
+log = logging.getLogger(__name__)
 
 
 def digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+class Destination(NamedTuple):
+    """Куда уйдёт доступ. name пустое, если приложение серверу незнакомо."""
+
+    name: str
+    address: str
+
+
+def destination(uri: str) -> Destination:
+    parts = urlsplit(uri)
+    address = parts.netloc if parts.scheme in ("http", "https") else f"{parts.scheme}:"
+    if parts.scheme == "http":
+        return Destination("Программа на этом устройстве", address)
+    return Destination(next((name for prefix, name in KNOWN_APPS if uri.startswith(prefix)), ""), address)
+
+
+def redirect_allowed(uri: str) -> bool:
+    """Любой сайт по HTTPS, программа на этом же устройстве или приложение со своей схемой, например cursor://."""
+    try:
+        parts = urlsplit(uri)
+        host = parts.hostname
+    except ValueError:
+        return False
+    if parts.fragment or "@" in parts.netloc or "\\" in uri:
+        return False
+    if parts.scheme == "https":
+        return bool(host)
+    if parts.scheme == "http":
+        return host in LOOPBACK
+    return bool(parts.scheme) and parts.scheme not in UNSAFE_SCHEMES
 
 
 class Auth:
@@ -69,19 +122,14 @@ class Auth:
 
     # --- регистрация приложений ---
 
-    def _redirect_allowed(self, uri: str) -> bool:
-        if uri in self.config.redirect_uris:
-            return True
-        # Claude Code принимает ответ на случайном порту этого же компьютера.
-        return uri.startswith(("http://localhost:", "http://127.0.0.1:")) and "@" not in uri
-
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
         row = self.db.one("SELECT payload FROM oauth_clients WHERE id = ?", client_id)
         return OAuthClientInformationFull.model_validate_json(self.db.decrypt(row["payload"])) if row else None
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         uris = [str(u) for u in client_info.redirect_uris or []]
-        if not uris or not all(self._redirect_allowed(u) for u in uris):
+        if not 1 <= len(uris) <= MAX_REDIRECTS or not all(redirect_allowed(u) for u in uris):
+            log.warning("Отказ в регистрации приложения, адреса возврата: %r", [u[:200] for u in uris[:MAX_REDIRECTS]])
             raise RegistrationError("invalid_redirect_uri", "Этот адрес возврата не разрешён на сервере")
         # Регистрация открыта всем, поэтому старые клиенты без единого входа вытесняются.
         self.db.run(
@@ -183,6 +231,13 @@ class Auth:
     ) -> OAuthToken:
         if not refresh_token.subject:
             raise TokenError("invalid_grant")
+        if client.client_secret:
+            # Приложению с секретом чужой токен бесполезен, а Gemini просит его не менять: только продлеваем.
+            self.db.run("UPDATE oauth_grants SET expires_at = ? WHERE hash = ?",
+                        time.time() + REFRESH_TTL, digest(refresh_token.token))  # fmt: skip
+            access = self.put("access", {"client_id": refresh_token.client_id}, ACCESS_TTL, refresh_token.subject)
+            return OAuthToken(access_token=access, token_type="Bearer", expires_in=ACCESS_TTL,
+                              scope=SCOPE, refresh_token=refresh_token.token)  # fmt: skip
         # Прежний токен живёт ещё минуту: ответ с новым мог потеряться в сети.
         self.db.run("UPDATE oauth_grants SET expires_at = MIN(expires_at, ?) WHERE hash = ?",
                     time.time() + 60, digest(refresh_token.token))  # fmt: skip
@@ -196,5 +251,27 @@ class Auth:
                            resource=self.config.mcp_url, subject=data["user_id"])  # fmt: skip
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
-        self.db.run("DELETE FROM oauth_grants WHERE user_id = ? AND kind IN ('access', 'refresh') "
-                    "AND json_extract(payload, '$.client_id') = ?", token.subject, token.client_id)  # fmt: skip
+        self.disconnect(token.subject, token.client_id)
+
+    # --- подключённые приложения ---
+
+    async def apps(self, user_id: str) -> list[dict[str, Any]]:
+        """Приложения, у которых сейчас есть доступ к данным человека."""
+        rows = self.db.all(
+            "SELECT json_extract(payload, '$.client_id') AS id, MAX(expires_at) AS expires FROM oauth_grants "
+            "WHERE user_id = ? AND kind = 'refresh' AND expires_at > ? GROUP BY id ORDER BY expires DESC",
+            user_id, time.time(),
+        )  # fmt: skip
+        found = []
+        for row in rows:
+            client = await self.get_client(row["id"])
+            if client:
+                # Если среди адресов есть незнакомый, показываем его: знакомый мог быть добавлен для вида.
+                where = min((destination(str(u)) for u in client.redirect_uris or [""]), key=lambda d: bool(d.name))
+                found.append({"app_id": row["id"], "name": where.name or client.client_name or "Приложение",
+                              "address": where.address, "refreshed_at": row["expires"] - REFRESH_TTL})  # fmt: skip
+        return found
+
+    def disconnect(self, user_id: str | None, client_id: str) -> bool:
+        return self.db.run("DELETE FROM oauth_grants WHERE user_id = ? AND kind IN ('code', 'access', 'refresh') "
+                           "AND json_extract(payload, '$.client_id') = ?", user_id, client_id) > 0  # fmt: skip

@@ -79,7 +79,9 @@ def expired(files: list[dict[str, Any]], day: str) -> list[dict[str, Any]]:
 async def run(db: Database, google: Google, data_dir: Path, user_id: str) -> dict[str, Any]:
     user = db.user(user_id)
     if user is None or not user["google_refresh"]:
-        raise GoogleError("Нет доступа к Google Диску. Переподключите сервер в Claude и разрешите доступ к Диску")
+        raise GoogleError(
+            "Нет доступа к Google Диску. Переподключите Health Hub в своём чате и разрешите доступ к Диску"
+        )
     try:
         token = await google.access_token(db.decrypt(user["google_refresh"]))
         folder = await google.ensure_folder(token, user["drive_folder"], "Health Hub", None)

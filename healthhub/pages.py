@@ -11,7 +11,8 @@ HOME = """
 Это личный некоммерческий сервер для семьи и друзей владельца. Войти могут только приглашённые.</p>
 <h2>Что он умеет</h2>
 <ul>
-<li>Записывает еду. Вы описываете её в чате с Claude или присылаете фото, а сервер сохраняет готовые числа.</li>
+<li>Записывает еду. Вы описываете её в чате, например в Claude, ChatGPT или Gemini, или присылаете фото, а
+сервер сохраняет готовые числа.</li>
 <li>Считает дефицит или профицит калорий по цели, которую вы задали.</li>
 <li>По желанию читает ваши данные Garmin: калории, пульс, сон, вес, воду и тренировки.</li>
 <li>Каждую ночь сохраняет копию ваших данных на ваш собственный Google Диск.</li>
@@ -24,12 +25,13 @@ HOME = """
 </ul>
 <p>Подробности: <a href="/privacy">политика конфиденциальности</a> и <a href="/terms">условия использования</a>.</p>
 <h2>Как подключиться</h2>
-<p>Попросите владельца вас пригласить, затем добавьте сервер в Claude как коннектор. Вход откроется сам.</p>
+<p>Попросите владельца вас пригласить, затем добавьте сервер в свой чат: Claude, ChatGPT, Gemini
+или другое приложение с поддержкой MCP. Вход откроется сам.</p>
 <div lang="en">
 <h2>In English</h2>
 <p>Health Hub is a private, non-commercial server for its owner's family and friends. It keeps a food diary, calculates
 the calories and macronutrients left for the day, optionally reads the user's own Garmin data, and works through
-an AI chat app such as Claude. Only invited people can sign in.</p>
+an AI chat app such as Claude, ChatGPT or Gemini. Only invited people can sign in.</p>
 <p>It requests your Google email address and account ID to sign you in and check your invitation, and access
 to the Drive
 files it creates itself to save nightly backups of your data to your own Google Drive. It cannot see your other files.
@@ -59,8 +61,9 @@ Health Hub, кладёт туда копии ваших данных и удал
 На страницах входа используется один временный cookie, рекламы и счётчиков нет.</p>
 <h2>Кто получает данные</h2>
 <ul>
-<li><b>Приложение чата, которое вы подключили</b>, например Claude. Оно получает данные, которые запрашивает, чтобы вам
-ответить. Дальше действуют правила этого приложения.</li>
+<li><b>Каждое приложение, которое вы подключили</b>, например Claude, ChatGPT или Gemini. Оно получает данные,
+которые запрашивает, чтобы вам
+ответить. Дальше действуют правила этого приложения. Отключить приложение можно в чате.</li>
 <li><b>Google</b> хранит копии на вашем Диске.</li>
 <li><b>Хостинг</b>, на котором работает сервер.</li>
 <li><b>Владелец сервера</b> технически может открыть базу. Он делает это только для ремонта и защиты сервера, по вашей
@@ -94,7 +97,8 @@ and delete old ones. Health Hub cannot see your other files or your Google passw
 you connect
 Garmin, also your health metrics and workout files, which may include routes. Google and Garmin credentials are stored
 encrypted. Health records and Drive backups have no additional encryption. Connections use HTTPS.</p>
-<p><b>Who receives data.</b> The chat app you connect, such as Claude, receives the data it requests to answer you.
+<p><b>Who receives data.</b> Each app you connect, such as Claude, ChatGPT or Gemini, receives the data it
+requests to answer you.
 Google stores the backups in your Drive. The hosting provider runs the server. The server owner can technically open
 the database and does so only for maintenance and security, at your request, or when required by law. Data is not sold,
 used for advertising, or used by the server to train AI models.</p>
@@ -124,7 +128,7 @@ TERMS = f"""
 <li>Сервер работает как есть: возможны ошибки, перерывы и потеря данных. Владелец может изменить или закрыть его
 и отозвать приглашение.</li>
 <li>Перестать пользоваться можно в любой момент: удалите свои данные через чат и отключите коннектор.</li>
-<li>Google, Garmin и Claude работают по собственным условиям. Health Hub не связан с этими компаниями.</li>
+<li>Google, Garmin и приложения чата работают по собственным условиям. Health Hub не связан с этими компаниями.</li>
 </ul>
 <p>Как сервер обращается с данными, описано в <a href="/privacy">политике конфиденциальности</a>.</p>
 <div lang="en">
@@ -134,6 +138,6 @@ nutrition and activity figures are estimates, so consult a doctor about health d
 and Garmin accounts. The server is provided as is, may have errors, interruptions or data loss, and may be changed or
 closed by its owner. You can stop at any time by deleting your data in the chat and removing the connector.
 Health Hub is
-not affiliated with Google, Garmin or Anthropic. See the <a href="/privacy">privacy policy</a>.</p>
+not affiliated with Google, Garmin, Anthropic or OpenAI. See the <a href="/privacy">privacy policy</a>.</p>
 </div>
 """

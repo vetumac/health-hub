@@ -21,10 +21,10 @@ def test_mcp_requires_token_and_points_to_metadata(hub):
     assert issuer["code_challenge_methods_supported"] == ["S256"]
 
 
-@pytest.mark.parametrize("uri", ["https://evil.example/cb", "http://localhost:1@evil.example/", "https://claude.ai/x"])
-def test_foreign_redirects_are_refused(hub, uri):
+@pytest.mark.parametrize("uri", ["http://evil.example/cb", "http://localhost:1@evil.example/", "https://a@b.example/",
+                                 "https://a.example/#x", "javascript:alert(1)", "data:text/html,x"])  # fmt: skip
+def test_unsafe_redirects_are_refused(hub, uri):
     assert hub.register(uri).status_code == 400
-    assert hub.register("http://localhost:5555/callback").status_code == 201
 
 
 def test_stranger_and_unverified_email_are_refused(hub, world):
@@ -49,8 +49,8 @@ def test_cannot_finish_before_google(hub):
 def test_code_works_once_and_refresh_rotates(hub):
     hub.begin("owner@example.com")
     done = hub.finish(action="skip")
-    assert done.headers["location"].startswith(CALLBACK)
-    code = re.search(r"code=([^&]+)", done.headers["location"])[1]
+    assert hub.target(done).startswith(CALLBACK)
+    code = re.search(r"code=([^&]+)", hub.target(done))[1]
     first = hub.token(code)
     assert first.status_code == 200
     assert hub.token(code).status_code == 400
@@ -108,5 +108,5 @@ def test_page_offers_to_continue_without_garmin(hub):
 
 def test_key_is_not_lost_when_enter_presses_first_button(hub):
     hub.begin("owner@example.com")
-    assert hub.finish(action="skip", key="good-key").status_code == 303
+    assert hub.finish(action="skip", key="good-key").status_code == 200
     assert hub.user()["garmin_key"]

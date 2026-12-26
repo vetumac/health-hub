@@ -65,7 +65,7 @@ class Google:
         except httpx.HTTPError as e:
             raise GoogleError("Google не отвечает") from e
         if response.status_code == 400 and "invalid_grant" in response.text:
-            raise AccessLost("Доступ к Google Диску отозван или истёк. Переподключите сервер в Claude")
+            raise AccessLost("Доступ к Google Диску отозван или истёк. Переподключите Health Hub в своём чате")
         if response.status_code >= 400:
             raise GoogleError(f"Google ответил ошибкой {response.status_code}")
         return response.json()["access_token"]

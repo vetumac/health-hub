@@ -126,6 +126,11 @@ def log(db: Database, user: dict[str, Any], request_id: str, meal: dict[str, Any
     )
     saved = db.one("SELECT * FROM meals WHERE user_id = ? AND request_id = ?", user["id"], request_id)
     assert saved is not None
+    if not created and (saved["name"], saved["day"]) != (row["name"], row["day"]):
+        # Человек пишет из разных чатов, и они могли придумать одинаковый код.
+        raise InvalidMeal(
+            f"request_id уже занят записью «{saved['name']}» за {saved['day']}. Возьми новый случайный код"
+        )
     return public(saved), bool(created)
 
 

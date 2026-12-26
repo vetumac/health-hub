@@ -1,4 +1,4 @@
-"""Инструменты MCP, которые видит Claude."""
+"""Инструменты MCP, которые видит приложение с чатом."""
 
 import json
 import time
@@ -84,7 +84,9 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
 
     @mcp.tool(annotations=WRITE)
     def log_meal(
-        request_id: Annotated[str, Field(description="Новый случайный код. При повторе того же вызова — прежний")],
+        request_id: Annotated[
+            str, Field(description="Новый случайный код, например UUID. При повторе того же вызова — прежний")
+        ],
         name: Annotated[str, Field(description="Название блюда")],
         eaten_at: Annotated[str, Field(description="Когда съедено, ISO 8601. Без пояса — местное время человека")],
         kcal: float,
@@ -336,8 +338,8 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         return {"note": note, "day": day_result(user, balance.today(user))}
 
     @mcp.tool(annotations=READ)
-    def connection_status() -> dict[str, Any]:
-        """Состояние Garmin, загрузки истории и копий на Google Диск."""
+    async def connection_status() -> dict[str, Any]:
+        """Состояние Garmin, загрузки истории, копий на Google Диск и список подключённых приложений."""
         user = me()
         return {
             "email": user["email"], "timezone": user["timezone"],
@@ -347,7 +349,17 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
             if user["garmin_key"] else {"connected": False, "note": "Не обязателен: дневник питания работает и так"},
             "backup": {"drive_connected": bool(user["google_refresh"]), "last_at": iso(user["last_backup_at"]),
                        "error": user["backup_error"]},
+            "apps": [{**a, "refreshed_at": iso(a["refreshed_at"])} for a in await auth.apps(user["id"])],
         }  # fmt: skip
+
+    @mcp.tool(annotations=REMOVE)
+    def disconnect_app(
+        app_id: Annotated[str, Field(description="app_id из connection_status")],
+    ) -> dict[str, Any]:
+        """Отключить от Health Hub одно приложение человека. Данные и остальные приложения не меняются."""
+        if not auth.disconnect(me()["id"], app_id):
+            raise ToolError("Такое приложение не подключено")
+        return {"disconnected": True}
 
     @mcp.tool(annotations=WRITE)
     def connect_garmin() -> dict[str, Any]:

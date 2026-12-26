@@ -64,7 +64,7 @@ def main() -> None:
         db = Database(config.data_dir / "health.db", config.encryption_key)
         user = db.one("SELECT id FROM users WHERE email = ?", args.email.lower())
         if user is None:
-            raise SystemExit("Сначала этот человек должен один раз подключиться через Claude")
+            raise SystemExit("Сначала этот человек должен один раз подключиться к серверу")
         print("Восстановлено:", backup.restore(db, user["id"], args.file.read_bytes()))
 
 

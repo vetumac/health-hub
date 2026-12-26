@@ -11,7 +11,7 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 from starlette.routing import Route
 
 from . import pages
-from .auth import LOGIN_TTL, Auth
+from .auth import LOGIN_TTL, Auth, destination
 from .config import Config
 from .db import Database
 from .garmin import KEY_PAGE, Garmin, GarminError, KeyRejected
@@ -28,7 +28,7 @@ border:1px solid #8888;border-radius:8px}button{width:100%;padding:12px;margin-t
 font-weight:600;border:0;border-radius:8px;background:#1d5fd1;color:#fff;cursor:pointer}
 h2{font-size:18px;margin:28px 0 0}summary{cursor:pointer;padding:12px;margin-top:16px;border:1px solid #8888;
 border-radius:8px;text-align:center;font-weight:600}ul{padding-left:20px}li{margin:6px 0}
-.error{border-left:4px solid #c62828;
+.check{border:1px solid #8888;border-radius:8px;padding:12px}.error{border-left:4px solid #c62828;
 padding:4px 12px}small{opacity:.75}
 """
 
@@ -52,26 +52,23 @@ class Web:
             Route("/garmin", self.garmin_save, methods=["POST"]),
         ]
 
-    def page(self, title: str, body: str, status: int = 200) -> HTMLResponse:
+    def page(self, title: str, body: str, status: int = 200, head: str = "") -> HTMLResponse:
         nonce = secrets.token_urlsafe(16)
         text = (
             f'<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>{html.escape(title)}</title>'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
-            f'<style nonce="{nonce}">{STYLE}</style></head><body><main><h1>{html.escape(title)}</h1>{body}</main>'
+            f'<style nonce="{nonce}">{STYLE}</style>{head}</head><body><main><h1>{html.escape(title)}</h1>{body}</main>'
             f'<script nonce="{nonce}">for(const i of document.querySelectorAll("[name=timezone]"))'
             "i.value=Intl.DateTimeFormat().resolvedOptions().timeZone</script></body></html>"
         )
-        # После отправки формы браузер переходит в приложение, поэтому адреса возврата разрешены явно.
-        targets = "https://claude.ai https://claude.com http://localhost:* http://127.0.0.1:*"
-        extra = " ".join(u for u in self.config.redirect_uris if u.startswith("https://"))
         return HTMLResponse(text, status, headers={
             "Content-Security-Policy": f"default-src 'none'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; "
-            f"form-action 'self' {targets} {extra}; frame-ancestors 'none'; base-uri 'none'",
+            "form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
             "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
         })  # fmt: skip
 
     def expired(self) -> HTMLResponse:
-        return self.page("Ссылка устарела", "<p>Вернитесь в Claude и начните подключение заново.</p>", 400)
+        return self.page("Ссылка устарела", "<p>Вернитесь в приложение и начните подключение заново.</p>", 400)
 
     async def health(self, request: Request) -> Response:
         self.db.one("SELECT 1")
@@ -115,7 +112,7 @@ class Web:
             return self.expired()
         code = request.query_params.get("code")
         if not code:
-            return self.page("Вход отменён", "<p>Google не подтвердил вход. Попробуйте ещё раз из Claude.</p>", 400)
+            return self.page("Вход отменён", "<p>Google не подтвердил вход. Попробуйте ещё раз из приложения.</p>", 400)
         try:
             tokens = await self.google.exchange_code(code, data["verifier"])
             profile = await self.google.userinfo(tokens["access_token"])
@@ -134,11 +131,12 @@ class Web:
     def consent(self, login: str, data: dict, user_id: str, error: str | None = None) -> HTMLResponse:
         user = self.db.user(user_id)
         assert user is not None
-        host = data["redirect_uri"].split("/")[2]
+        name, address = destination(data["redirect_uri"])
         body = f"<p>Вы вошли как <b>{html.escape(user['email'])}</b>.</p>"
         body += (
-            f"<p>Приложение <b>{html.escape(data['client_name'][:80])}</b> ({html.escape(host)}) сможет читать "
-            "ваши данные о здоровье и вести дневник питания.</p>"
+            f"<p><b>{html.escape(name or data['client_name'][:80])}</b> сможет читать ваши данные о здоровье и вести "
+            f"дневник питания. Доступ уйдёт на адрес <b>{html.escape(address)}</b>.</p>"
+            "<p>Продолжайте, только если вы сами сейчас подключаете это приложение. Иначе закройте страницу.</p>"
         )
         body += '<p><small><a href="/privacy" target="_blank">Как Health Hub хранит данные</a></small></p>'
         if not user["google_refresh"]:
@@ -149,6 +147,13 @@ class Web:
         body += '<form method="post" action="/finish">'
         body += f'<input type="hidden" name="id" value="{html.escape(login)}">'
         body += '<input type="hidden" name="timezone">'
+        if not name:
+            # Название приложение придумывает себе само, поэтому человек подтверждает именно адрес.
+            body += (
+                '<p class="error">Это приложение серверу незнакомо, и назваться оно могло как угодно. Проверьте адрес.'
+                '</p><label class="check"><input type="checkbox" name="trusted" value="yes" required> '
+                f"Я доверяю адресу {html.escape(address)}</label>"
+            )
         if user["garmin_key"]:
             body += '<p>Garmin уже подключён.</p><button name="action" value="skip">Разрешить доступ</button></form>'
         else:
@@ -158,7 +163,7 @@ class Web:
                 '<button name="action" value="skip">Продолжить без Garmin</button>'
                 f"<details{' open' if error else ''}><summary>Подключить Garmin</summary>{self.key_field(error)}"
                 '<button name="action" value="key">Подключить Garmin и продолжить</button></details>'
-                "<p><small>Подключить Garmin можно и позже: попросите об этом Claude.</small></p></form>"
+                "<p><small>Подключить Garmin можно и позже: попросите об этом в чате.</small></p></form>"
             )
         return self.page("Подключение Health Hub", body, 400 if error else 200)
 
@@ -179,6 +184,8 @@ class Web:
         if data is None or not data["user_id"]:
             return self.expired()
         user_id = data["user_id"]
+        if not destination(data["redirect_uri"]).name and form.get("trusted") != "yes":
+            return self.consent(login, data, user_id)
         self.save_timezone(user_id, str(form.get("timezone", "")))
         # Enter в поле нажимает первую кнопку, поэтому вставленный ключ важнее названия кнопки.
         if form.get("action") == "key" or str(form.get("key", "")).strip():
@@ -189,7 +196,13 @@ class Web:
             target = self.auth.finish(login)
         except ValueError:
             return self.expired()
-        response = RedirectResponse(target, 303, headers={"Cache-Control": "no-store"})
+        # Не 303: браузер проверяет form-action на каждом шаге после формы, а Gemini переадресует дальше сам.
+        link = html.escape(target)
+        response = self.page(
+            "Доступ разрешён",
+            f'<p>Возвращаемся в приложение. Если ничего не происходит, <a href="{link}">нажмите сюда</a>.</p>',
+            head=f'<meta http-equiv="refresh" content="0;url={link}">',
+        )
         response.delete_cookie(self.cookie, path="/", secure=self.config.secure, httponly=True, samesite="lax")
         return response
 
@@ -252,5 +265,5 @@ class Web:
         if user and user["garmin_error"]:
             text = "<p>Ключ сохранён, но Garmin сейчас не отвечает. Сервер повторит попытку сам.</p>"
         else:
-            text = "<p>Ключ принят. Можно вернуться в Claude: данные начнут появляться в течение пары минут.</p>"
+            text = "<p>Ключ принят. Можно вернуться в чат: данные начнут появляться в течение пары минут.</p>"
         return self.page("Garmin подключён", text)
