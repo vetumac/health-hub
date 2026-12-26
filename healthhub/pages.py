@@ -53,7 +53,8 @@ Health Hub, кладёт туда копии ваших данных и удал
 <ul>
 <li>адрес почты, номер аккаунта Google, часовой пояс и ключ доступа к Google;</li>
 <li>дневник питания, вес и ваши цели;</li>
-<li>если вы подключили Garmin: ключ Garmin, показатели здоровья и файлы тренировок, в которых может быть маршрут;</li>
+<li>если вы подключили Garmin: ключ Garmin и всё, что Garmin отдаёт по нему: показатели здоровья,
+профиль, тренировки с маршрутом, а если вы ведёте их в Garmin, то и дневник питания и календарь цикла;</li>
 <li>адреса приглашённых людей.</li>
 </ul>
 <p>Фотографии еды на сервер не попадают. Ключи Google и Garmin хранятся зашифрованными, пароль от Garmin не нужен.
@@ -77,7 +78,8 @@ Health Hub, кладёт туда копии ваших данных и удал
 <h2>Сколько хранятся данные и как их удалить</h2>
 <ul>
 <li>Данные на сервере хранятся, пока вы их не удалите. Напишите в чате: «Удали все мои данные из Health Hub».</li>
-<li>На Диске остаются копии за последние 14 дней и первая копия каждого месяца. Удаление с сервера их не затрагивает,
+<li>На Диске остаются копии за последние 14 дней и первая копия каждого месяца, а также подробные данные Garmin
+и файлы тренировок. Удаление с сервера их не затрагивает,
 папку Health Hub вы удаляете сами.</li>
 <li>Доступ к Google можно отозвать в <a href="https://myaccount.google.com/connections">настройках аккаунта Google</a>.
 После этого новые копии не сохраняются, а данные на сервере остаются до удаления.</li>
@@ -95,7 +97,8 @@ Google Drive
 and delete old ones. Health Hub cannot see your other files or your Google password.</p>
 <p><b>What we store.</b> Your email address, Google account ID, time zone, food diary, weight and targets. If
 you connect
-Garmin, also your health metrics and workout files, which may include routes. Google and Garmin credentials are stored
+Garmin, also everything its API provides: health metrics, profile, workouts with
+routes, and, if you keep them in Garmin, food logs and menstrual cycle data. Google and Garmin credentials are stored
 encrypted. Health records and Drive backups have no additional encryption. Connections use HTTPS.</p>
 <p><b>Who receives data.</b> Each app you connect, such as Claude, ChatGPT or Gemini, receives the data it
 requests to answer you.
@@ -106,7 +109,8 @@ used for advertising, or used by the server to train AI models.</p>
 <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>,
 including the Limited Use requirements.</p>
 <p><b>Retention and deletion.</b> Data stays on the server until you delete it by asking in the chat: "Delete all my
-Health Hub data". Backups in your Drive are kept for 14 days, plus the first one of each month, and you
+Health Hub data". Backups in your Drive are kept for 14 days, plus the first one of each month, and detailed
+Garmin data and workout files are kept, and you
 delete that folder
 yourself. You can revoke access in your
 <a href="https://myaccount.google.com/connections">Google Account settings</a>; this stops new backups but

@@ -19,7 +19,7 @@ from healthhub.config import Config
 from healthhub.google import DRIVE_SCOPE
 
 CALLBACK = "https://claude.ai/api/mcp/auth_callback"
-FIRST_DAY = date(2024, 3, 1)
+FIRST_DAY = datetime.now(UTC).date() - timedelta(days=70)
 
 
 def jwt(ttl=86_400):
@@ -35,14 +35,16 @@ class World:
         self.email, self.verified, self.scope = "owner@example.com", True, f"openid email {DRIVE_SCOPE}"
         self.files, self.uploads = {}, {}
         self.drive_ok = True
-        self.activity_count = 60
+        self.activity_count, self.page_cap = 60, 45
+        self.deleted, self.edited, self.food_days, self.deleted_weights = set(), {}, set(), set()
 
     def handle(self, request):
         url, path = request.url, request.url.path
         self.calls.append((request.method, url.host, path, dict(url.params), dict(request.headers)))
         for part, status in self.status.items():
             if part in path:
-                return httpx.Response(status)
+                code, headers = status if isinstance(status, tuple) else (status, {})
+                return httpx.Response(code, headers=headers)
         return self.garmin(request, path) if "garmin" in url.host else self.google(request, url, path)
 
     def garmin(self, request, path):
@@ -50,12 +52,13 @@ class World:
             good = request.headers["authorization"].startswith("ApiKey good")
             return httpx.Response(200, text=jwt()) if good else httpx.Response(401)
         params, today = request.url.params, datetime.now(UTC).date()
-        if "dailysummaries" in path or "dailySleepSummaries" in path:
+        if "startDate" in params:
             start, end = params["startDate"], params["endDate"]
         elif m := re.search(r"/(\d{4}-\d\d-\d\d)/(\d{4}-\d\d-\d\d)$", path):
             start, end = m.groups()
         else:
-            start = end = params.get("date", str(today))
+            found = re.search(r"/(\d{4}-\d\d-\d\d)$", path)
+            start = end = params.get("date") or params.get("calendarDate") or (found[1] if found else str(today))
         first, last = max(FIRST_DAY, date.fromisoformat(start)), min(today, date.fromisoformat(end))
         days = [str(first + timedelta(days=i)) for i in range((last - first).days + 1)]
         if "dailysummaries" in path:
@@ -68,15 +71,48 @@ class World:
         if "/hrv/daily" in path:
             return httpx.Response(200, json={"hrvSummaries": [{"calendarDate": d, "weeklyAvg": 50} for d in days]})
         if "/weight/range" in path:
-            rows = [{"summaryDate": d, "latestWeight": {"weight": 80_000.0}} for d in days]
+            rows = [{"summaryDate": d, "latestWeight": {"weight": 80_000.0}} for d in days
+                    if d not in self.deleted_weights]  # fmt: skip
             return httpx.Response(200, json={"dailyWeightSummaries": rows})
         if "dailyHeartRate" in path:
             return httpx.Response(200, json={"heartRateValues": [[1, 60]]})
         if "search/activities" in path:
             offset, limit = int(params["start"]), int(params["limit"])
             rows = [{"activityId": 1000 + i, "startTimeLocal": f"{today - timedelta(days=i)} 08:00:00", "calories": 300,
-                     "activityType": {"typeKey": "running"}} for i in range(self.activity_count)]  # fmt: skip
-            return httpx.Response(200, json=rows[offset : offset + limit])
+                     "activityType": {"typeKey": "running"}, **self.edited.get(1000 + i, {})}
+                    for i in range(self.activity_count) if 1000 + i not in self.deleted]  # fmt: skip
+            return httpx.Response(200, json=rows[offset : offset + min(limit, self.page_cap)])
+        if "/stats/" in path:
+            return httpx.Response(200, json=[{"calendarDate": d, "totalSteps": 1, "valueInML": 1} for d in days])
+        if "bodyBattery/reports" in path:
+            return httpx.Response(
+                200, json=[{"date": d, "charged": 50, "bodyBatteryValuesArray": [[1, 2]]} for d in days]
+            )
+        if "maxmet" in path:
+            return httpx.Response(200, json=[{"generic": {"calendarDate": d, "vo2MaxValue": 50}} for d in days[:1]])
+        if "wellnessactivity" in path:
+            return httpx.Response(200, json=[{"calendarDate": d, "activityName": n} for d in days[:1] for n in "ab"])
+        if "weightgoal" in path or "menstrualcycle" in path:
+            return httpx.Response(204)
+        if path.endswith("dailySleep"):
+            return httpx.Response(200, json={"dailySleepDTO": {"calendarDate": start}, "sleepLevels": [1]})
+        if "/hrv-service/hrv/" in path:
+            return httpx.Response(200, json={"hrvSummary": {"calendarDate": start}, "hrvReadings": [1]})
+        if "spo2acclimation" in path:
+            return httpx.Response(200, json={"averageSpO2": None, "spO2HourlyAverages": []})
+        if "food/logs" in path:
+            foods = [{"foodName": "x"}] if start in self.food_days else []
+            return httpx.Response(200, json={"mealDetails": [{"loggedFoods": foods}]})
+        if "fitnessage" in path:
+            return httpx.Response(200, json={"fitnessAge": 30})
+        if path.endswith("/usersummary/daily"):
+            return httpx.Response(200, json={"calendarDate": start, "totalSteps": 1})
+        if m := re.search(r"/activity-service/activity/(\d+)(/workouts)?$", path):
+            if m[2] or int(m[1]) in self.deleted:
+                return httpx.Response(404)
+            return httpx.Response(200, json={"activityId": int(m[1]), "summaryDTO": {}})
+        if path.endswith(("/settings", "/heartRateZones/v2", "/activityTypes/simple")):
+            return httpx.Response(200, json={"value": 1})
         if "/files/activity/" in path:
             if path.endswith("1003"):
                 return httpx.Response(404)
