@@ -25,7 +25,8 @@ justify-content:center}main{max-width:460px;width:100%}h1{font-size:22px;line-he
 font-weight:600;margin:20px 0 6px}input[type=password]{width:100%;box-sizing:border-box;padding:12px;font:inherit;
 border:1px solid #8888;border-radius:8px}button{width:100%;padding:12px;margin-top:16px;font:inherit;
 font-weight:600;border:0;border-radius:8px;background:#1d5fd1;color:#fff;cursor:pointer}
-button.quiet{background:none;color:inherit;border:1px solid #8888}.error{border-left:4px solid #c62828;
+h2{font-size:18px;margin:28px 0 0}summary{cursor:pointer;padding:12px;margin-top:16px;border:1px solid #8888;
+border-radius:8px;text-align:center;font-weight:600}.error{border-left:4px solid #c62828;
 padding:4px 12px}small{opacity:.75}
 """
 
@@ -134,9 +135,14 @@ class Web:
         if user["garmin_key"]:
             body += '<p>Garmin уже подключён.</p><button name="action" value="skip">Разрешить доступ</button></form>'
         else:
-            body += self.key_field(error)
-            body += '<button name="action" value="key">Подключить Garmin и разрешить доступ</button>'
-            body += '<button class="quiet" name="action" value="skip">Разрешить доступ, Garmin позже</button></form>'
+            body += (
+                "<h2>Есть часы Garmin?</h2><p>Они не обязательны. Без них можно записывать еду и вес, а расход калорий "
+                "Health Hub возьмёт из дневной нормы, которую вы зададите в чате.</p>"
+                '<button name="action" value="skip">Продолжить без Garmin</button>'
+                f"<details{' open' if error else ''}><summary>Подключить Garmin</summary>{self.key_field(error)}"
+                '<button name="action" value="key">Подключить Garmin и продолжить</button></details>'
+                "<p><small>Подключить Garmin можно и позже: попросите об этом Claude.</small></p></form>"
+            )
         return self.page("Подключение Health Hub", body, 400 if error else 200)
 
     @staticmethod
@@ -157,7 +163,8 @@ class Web:
             return self.expired()
         user_id = data["user_id"]
         self.save_timezone(user_id, str(form.get("timezone", "")))
-        if form.get("action") == "key":
+        # Enter в поле нажимает первую кнопку, поэтому вставленный ключ важнее названия кнопки.
+        if form.get("action") == "key" or str(form.get("key", "")).strip():
             error = await self.save_key(user_id, str(form.get("key", "")))
             if error:
                 return self.consent(login, data, user_id, error)
@@ -172,7 +179,7 @@ class Web:
     def save_timezone(self, user_id: str, timezone: str) -> None:
         user = self.db.user(user_id)
         # Дальше пояс меняют в чате: повторный вход из поездки не должен его сбивать.
-        if user and user["last_sync_at"] == 0 and not user["garmin_key"] and timezone in available_timezones():
+        if user and time.time() - user["created_at"] < 3600 and timezone in available_timezones():
             self.db.update_user(user_id, timezone=timezone)
 
     async def save_key(self, user_id: str, key: str) -> str | None:

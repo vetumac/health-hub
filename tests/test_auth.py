@@ -99,3 +99,14 @@ def test_owner_invites_and_removes(hub):
         hub.call(friend, "manage_access", action="list")
     hub.call(owner, "manage_access", action="remove", email="friend@example.com")
     assert hub.rpc(friend, "tools/list").status_code == 401
+
+
+def test_page_offers_to_continue_without_garmin(hub):
+    page = hub.begin("owner@example.com").text
+    assert "Продолжить без Garmin" in page and "не обязательны" in page
+
+
+def test_key_is_not_lost_when_enter_presses_first_button(hub):
+    hub.begin("owner@example.com")
+    assert hub.finish(action="skip", key="good-key").status_code == 303
+    assert hub.user()["garmin_key"]

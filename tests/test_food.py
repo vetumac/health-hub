@@ -81,14 +81,65 @@ def test_factor_estimate_from_weight(hub, access):
         # вес падает на 0,05 кг в день: реальный расход 1600 + 385 = 1985
         db.put_daily(user["id"], "weight", str(day), {"latestWeight": {"weight": 80 + 0.05 * i}})
     out = hub.call(access, "get_period_summary", start=str(today - timedelta(days=28)), end=str(today))
-    assert out["days_with_food_and_garmin"] == 28
+    assert out["days_counted"] == 28
     assert out["weight_trend_kg_per_week"] == pytest.approx(-0.35, abs=0.01)
-    estimate = out["active_factor_estimate"]
+    estimate = out["real_spend_estimate"]
     assert estimate["ready"] and estimate["real_daily_spend_kcal"] == pytest.approx(1985, abs=5)
     assert estimate["suggested_active_factor"] == pytest.approx(0.37, abs=0.01)
 
 
-def test_no_garmin_data_is_said_plainly(hub):
+@pytest.fixture
+def no_watch(hub, world):
     token = hub.connect(key=None)["access_token"]
-    day = hub.call(token, "log_meal", **MEAL)["day"]
-    assert "remaining" not in day and "Нет данных Garmin" in day["problem"]
+    yield token
+    assert world.garmin_paths() == []  # без ключа сервер к Garmin не обращается
+
+
+def test_food_diary_works_without_garmin_and_norm(hub, no_watch):
+    hub.call(no_watch, "set_targets", protein_g=100)
+    day = hub.call(no_watch, "log_meal", **MEAL)["day"]
+    assert day["eaten"]["kcal"] == 518 and "daily_burn_kcal" in day["problem"]
+    assert day["remaining"] == {"kcal": None, "protein_g": 58, "fat_g": None, "carbs_g": None}
+    assert hub.call(no_watch, "connection_status")["garmin"]["connected"] is False
+    with pytest.raises(AssertionError, match="не подключён"):
+        hub.call(no_watch, "sync_now")
+
+
+def test_remaining_from_daily_norm(hub, no_watch):
+    burn = hub.call(no_watch, "estimate_daily_burn", sex="female", age=35, height_cm=165, weight_kg=60,
+                    activity="light")  # fmt: skip
+    assert burn["resting_kcal"] == 1295 and burn["daily_burn_kcal"] == 1781
+    hub.call(no_watch, "set_targets", daily_burn_kcal=1800, kcal_delta=-300, protein_g=100, fat_g=50)
+    day = hub.call(no_watch, "log_meal", **MEAL)["day"]
+    assert day["burned"] == {"source": "daily_burn", "total_kcal_used": 1800}
+    assert day["remaining"]["kcal"] == 1500 - 518 and day["remaining"]["carbs_g"] == 162.5 - 56
+    # смена одной цели не сбрасывает норму
+    assert hub.call(no_watch, "set_targets", kcal_delta=0)["target"]["daily_burn_kcal"] == 1800
+
+
+def test_watch_data_beats_daily_norm(hub, access):
+    burned = hub.call(access, "set_targets", daily_burn_kcal=3000)["day"]["burned"]
+    assert burned["source"] == "garmin" and burned["total_kcal_used"] == 2200
+
+
+def test_norm_is_refined_from_weight_in_chat(hub, no_watch):
+    today = NOW.date()
+    for i in range(1, 29):
+        day = str(today - timedelta(days=i))
+        hub.call(no_watch, "log_meal", **{**MEAL, "request_id": f"d{i}", "eaten_at": f"{day}T12:00", "kcal": 1600,
+                                         "protein_g": 100, "fat_g": 66, "carbs_g": 150})  # fmt: skip
+        hub.call(no_watch, "log_weight", weight_kg=80 + 0.05 * i, day=day)
+    out = hub.call(no_watch, "get_period_summary", start=str(today - timedelta(days=28)), end=str(today))
+    assert out["real_spend_estimate"]["suggested_daily_burn_kcal"] == pytest.approx(1985, abs=5)
+    assert "suggested_active_factor" not in out["real_spend_estimate"]
+    week = hub.call(no_watch, "get_health_data", kind="weight", start=str(today - timedelta(days=7)), end=str(today))
+    assert len(week["days"]) == 7
+
+
+def test_schedule_only_backs_up_without_garmin(hub, no_watch, world):
+    hub.call(no_watch, "log_meal", **MEAL)
+    hub.call(no_watch, "log_weight", weight_kg=70)
+    hub.run(hub.sync.tick, hub.user()["id"])
+    assert hub.user()["garmin_error"] is None
+    hub.call(no_watch, "backup_now")
+    assert any(f["name"].endswith(".json.gz") for f in world.files.values())

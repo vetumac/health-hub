@@ -21,7 +21,8 @@ from .google import GoogleError
 from .sync import Sync
 
 INSTRUCTIONS = """\
-Health Hub хранит данные Garmin и дневник питания одного человека и считает баланс калорий.
+Health Hub ведёт дневник питания одного человека и считает баланс калорий. Данные часов Garmin подключаются \
+по желанию: многие пользуются сервером без них, и это нормально.
 
 Еда. Сервер не распознаёт блюда: это делаешь ты. По фото или описанию определи продукты и вес порций, \
 посчитай калории, белки, жиры, углеводы и, если можешь, микроэлементы. Если неясность сильно меняет итог \
@@ -31,6 +32,12 @@ Health Hub хранит данные Garmin и дневник питания о�
 Баланс. Числа об остатке, дефиците и избытке бери из get_day_balance и get_period_summary, сам их не считай. \
 Тренировки уже входят в активные калории дня, не прибавляй их отдельно. Если в ответе есть problem или \
 garmin_updated_at давний, скажи об этом.
+
+Без Garmin. Расход берётся из дневной нормы daily_burn_kcal. Если get_day_balance или log_meal сообщает, что норма \
+не задана, предложи её посчитать: спроси пол, возраст, рост, вес и образ жизни, вызови estimate_daily_burn, покажи \
+результат и после согласия сохрани через set_targets. Если человек хочет только записывать еду, норма не нужна. \
+В норму уже входит обычная активность, тренировки к ней не прибавляй. Вес из чата записывай через log_weight. \
+Подключать Garmin сам не предлагай, если человек сказал, что часов нет.
 
 Подключение. Ключ Garmin нельзя принимать в чате: вызови connect_garmin и дай человеку ссылку.
 """
@@ -172,8 +179,9 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
     def get_period_summary(start: Day, end: Day) -> dict[str, Any]:
         """Баланс, питание и вес за период до 180 дней. Сегодняшний незаконченный день не учитывается.
 
-        active_factor_estimate показывает, какой коэффициент к активным калориям следует из веса и дневника.
-        Предложи его человеку, а менять через set_targets можно только с его согласия.
+        real_spend_estimate показывает настоящий расход по весу и дневнику и предлагает поправку к активным
+        калориям Garmin или, без часов, новую дневную норму. Предложи её человеку, а менять через set_targets можно
+        только с его согласия.
         """
         check_range(start, end, 180)
         user = me()
@@ -186,7 +194,8 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         """Данные Garmin по дням.
 
         summary — шаги, калории, пульс, стресс, Body Battery, вода, дыхание, кислород; sleep — сон;
-        hrv — вариабельность пульса; weight — вес; heart_rate — ряд пульса за день (не больше 3 дней).
+        hrv — вариабельность пульса; weight — вес, в том числе записанный в чате; heart_rate — ряд пульса за день (не
+        больше 3 дней).
         """
         check_range(start, end, 3 if kind == "heart_rate" else 92)
         user = me()
@@ -195,7 +204,7 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
             rows = {d: {k: p[k] for k in SLEEP_FIELDS if p.get(k) is not None} for d, p in rows.items()}
         elif kind == "weight":
             kilos = balance.weights(db, user["id"], str(start), str(end))
-            rows = {d: {"weight_kg": kilos.get(d), "latest": p.get("latestWeight")} for d, p in rows.items()}
+            rows = {d: {"weight_kg": kg, "garmin": (rows.get(d) or {}).get("latestWeight")} for d, kg in kilos.items()}
         return {"kind": kind, "days": rows, "garmin_updated_at": iso(user["last_sync_at"])}
 
     @mcp.tool(annotations=READ)
@@ -239,9 +248,14 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         active_factor: Annotated[
             float | None, Field(ge=0, le=1.5, description="Доля активных калорий Garmin, которой верим")
         ] = None,
+        daily_burn_kcal: Annotated[
+            float | None,
+            Field(ge=800, le=8000, description="Расход в день без Garmin, вместе с обычной активностью"),
+        ] = None,
         timezone: Annotated[str | None, Field(description="Часовой пояс, например Europe/Madrid")] = None,
     ) -> dict[str, Any]:
-        """Настроить дефицит или профицит, БЖУ, поправку и часовой пояс. Действует с сегодняшнего дня.
+        """Настроить дефицит или профицит, БЖУ, дневной расход без Garmin, поправку и часовой пояс. Действует с
+        сегодняшнего дня.
 
         Передай только то, что меняется. Прошлые дни считаются по прежним целям.
         """
@@ -254,22 +268,62 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         day = str(balance.today(user))
         current = balance.target_for(db, user["id"], day)
         given = dict(kcal_delta=kcal_delta, protein_g=protein_g, fat_g=fat_g, carbs_g=carbs_g,
-                     active_factor=active_factor)  # fmt: skip
+                     active_factor=active_factor, daily_burn_kcal=daily_burn_kcal)  # fmt: skip
         changes = {k: v for k, v in given.items() if v is not None}
         if carbs_from_remaining:
             changes["carbs_g"] = None
         if changes:
             new = {**{k: current[k] for k in balance.DEFAULT_TARGET}, **changes}
-            db.run("INSERT OR REPLACE INTO targets (user_id, from_day, kcal_delta, protein_g, fat_g, carbs_g, "
-                   "active_factor) VALUES (?, ?, ?, ?, ?, ?, ?)", user["id"], day, new["kcal_delta"],
-                   new["protein_g"], new["fat_g"], new["carbs_g"], new["active_factor"])  # fmt: skip
+            # Имена колонок — ключи DEFAULT_TARGET, не ввод человека.
+            db.run(
+                f"INSERT OR REPLACE INTO targets (user_id, from_day, {', '.join(new)}) "
+                f"VALUES ({', '.join('?' * (len(new) + 2))})",
+                user["id"], day, *new.values(),
+            )  # fmt: skip
         return {"target": balance.target_for(db, user["id"], day), "timezone": user["timezone"],
                 "day": day_result(user, date.fromisoformat(day))}  # fmt: skip
+
+    @mcp.tool(annotations=READ)
+    def estimate_daily_burn(
+        sex: Literal["male", "female"],
+        age: Annotated[int, Field(ge=18, le=100)],
+        height_cm: Annotated[float, Field(ge=120, le=230)],
+        weight_kg: Annotated[float, Field(ge=30, le=350)],
+        activity: Annotated[
+            Literal["sedentary", "light", "moderate", "high", "very_high"],
+            Field(
+                description="sedentary — сидячий день; light — спорт 1–3 раза в неделю; moderate — 3–5; "
+                "high — 6–7; very_high — тяжёлый физический труд"
+            ),
+        ],
+    ) -> dict[str, Any]:
+        """Посчитать дневной расход калорий для человека без Garmin. Только для взрослых.
+
+        Ничего не сохраняет: покажи число человеку и после согласия передай daily_burn_kcal в set_targets.
+        """
+        return {**balance.estimate_burn(sex, age, height_cm, weight_kg, activity),
+                "note": "Оценка по формуле Миффлина — Сан-Жеора. Через три недели записей еды и веса "
+                        "get_period_summary предложит более точное число."}  # fmt: skip
+
+    @mcp.tool(annotations=WRITE)
+    def log_weight(
+        weight_kg: Annotated[float, Field(ge=20, le=400)],
+        day: Annotated[date | None, Field(description="Дата ГГГГ-ММ-ДД. Пусто — сегодня")] = None,
+    ) -> dict[str, Any]:
+        """Записать вес, если его не присылают весы Garmin. Новая запись за тот же день заменяет прежнюю."""
+        user = me()
+        chosen = day or balance.today(user)
+        if chosen > balance.today(user):
+            raise ToolError("Этот день ещё не наступил")
+        db.put_daily(user["id"], "weight_manual", str(chosen), {"weight_kg": weight_kg})
+        return {"day": str(chosen), "weight_kg": balance.weights(db, user["id"], str(chosen), str(chosen))[str(chosen)]}
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=True))
     async def sync_now() -> dict[str, Any]:
         """Забрать из Garmin свежую сводку и тренировки. Не чаще раза в 10 минут."""
         user = me()
+        if not user["garmin_key"]:
+            raise ToolError("Garmin не подключён, обновлять нечего. Дневник питания работает и без него")
         if time.time() - user["last_sync_at"] < 600:
             note = "Данные обновлялись меньше 10 минут назад"
         else:
@@ -287,9 +341,10 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         user = me()
         return {
             "email": user["email"], "timezone": user["timezone"],
-            "garmin": {"connected": bool(user["garmin_key"]), "updated_at": iso(user["last_sync_at"]),
-                       "error": user["garmin_error"], "requests_left_today": sync.garmin.remaining(user["id"])},
-            "history": sync.history_status(user["id"]),
+            "garmin": {"connected": True, "updated_at": iso(user["last_sync_at"]), "error": user["garmin_error"],
+                       "requests_left_today": sync.garmin.remaining(user["id"]),
+                       "history": sync.history_status(user["id"])}
+            if user["garmin_key"] else {"connected": False, "note": "Не обязателен: дневник питания работает и так"},
             "backup": {"drive_connected": bool(user["google_refresh"]), "last_at": iso(user["last_backup_at"]),
                        "error": user["backup_error"]},
         }  # fmt: skip

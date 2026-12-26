@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS targets (
   fat_g REAL,
   carbs_g REAL,
   active_factor REAL NOT NULL,
+  daily_burn_kcal REAL,
   PRIMARY KEY (user_id, from_day)
 );
 CREATE TABLE IF NOT EXISTS meals (
@@ -117,6 +118,13 @@ class Database:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Добавить колонки, которых не было в базах, созданных прежними версиями."""
+        columns = {r["name"] for r in self._conn.execute("PRAGMA table_info(targets)")}
+        if "daily_burn_kcal" not in columns:
+            self._conn.execute("ALTER TABLE targets ADD COLUMN daily_burn_kcal REAL")
 
     def close(self) -> None:
         self._conn.close()

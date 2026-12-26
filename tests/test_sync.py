@@ -28,7 +28,7 @@ def test_history_reaches_first_day_and_stops(hub, world):
         )
         assert row["first"] == str(FIRST_DAY)
         assert row["n"] == (datetime.now(UTC).date() - FIRST_DAY).days + 1, kind
-    history = hub.call(access, "connection_status")["history"]
+    history = hub.call(access, "connection_status")["garmin"]["history"]
     assert all(s["done"] for s in history.values())
     assert history["fit"]["saved"] == 59 and history["fit"]["failed"] == 1
     assert len(list((hub.config.data_dir / "fit" / user_id).iterdir())) == 59
@@ -38,7 +38,7 @@ def test_one_broken_section_does_not_block_history(hub, world):
     access = hub.connect()["access_token"]
     world.status["/weight/range"] = 400
     load_all(hub)
-    history = hub.call(access, "connection_status")["history"]
+    history = hub.call(access, "connection_status")["garmin"]["history"]
     assert "400" in history["weight"]["last_error"] and not history["weight"]["done"]
     assert history["hrv"]["done"] and history["fit"]["saved"] == 59
 

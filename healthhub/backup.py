@@ -13,7 +13,7 @@ from .google import FOLDER_TYPE, Google, GoogleError
 
 FORMAT = 1
 TABLES = {
-    "targets": ("from_day", "kcal_delta", "protein_g", "fat_g", "carbs_g", "active_factor"),
+    "targets": ("from_day", "kcal_delta", "protein_g", "fat_g", "carbs_g", "active_factor", "daily_burn_kcal"),
     "meals": ("id", "request_id", "eaten_at", "day", "name", "kcal", "protein_g", "fat_g", "carbs_g",
               "alcohol_g", "nutrients", "items", "source", "confidence", "note", "updated_at"),
     "garmin_daily": ("kind", "day", "payload", "fetched_at"),
@@ -52,7 +52,7 @@ def restore(db: Database, user_id: str, content: bytes) -> dict[str, int]:
                 db.run(
                     f"INSERT OR REPLACE INTO {table} (user_id, {', '.join(columns)}) "
                     f"VALUES ({', '.join('?' * (len(columns) + 1))})",
-                    user_id, *(row[c] for c in columns),
+                    user_id, *(row.get(c) for c in columns),
                 )  # fmt: skip
             counts[table] = len(body[table])
     return counts

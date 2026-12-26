@@ -8,7 +8,14 @@ from zoneinfo import ZoneInfo
 from . import nutrition
 from .db import Database
 
-DEFAULT_TARGET = {"kcal_delta": 0.0, "protein_g": None, "fat_g": None, "carbs_g": None, "active_factor": 0.8}
+DEFAULT_TARGET = {
+    "kcal_delta": 0.0,
+    "protein_g": None,
+    "fat_g": None,
+    "carbs_g": None,
+    "active_factor": 0.8,
+    "daily_burn_kcal": None,
+}
 KCAL_PER_KG = 7700
 
 
@@ -47,40 +54,31 @@ def day_balance(db: Database, user: dict[str, Any], day: date) -> dict[str, Any]
     target = target_for(db, user["id"], iso)
     meals = nutrition.between(db, user["id"], iso, iso)
     eaten = nutrition.totals(meals)
-    burned = _calories(db.daily(user["id"], "summary", iso, iso).get(iso))
-    active, resting = burned.get("burnedActive"), burned.get("burnedResting")
     in_progress = day >= now
-    basis = "reported"
-    if in_progress:
-        resting, basis = full_day_resting(db, user["id"], day, resting)
-
+    burned = _burned(db, user["id"], day, target, in_progress)
     out: dict[str, Any] = {
         "day": iso,
         "status": "in_progress" if in_progress else "finished",
         "eaten": eaten,
-        "burned": {
-            "resting_kcal": resting,
-            "resting_basis": basis,
-            "active_kcal_garmin": active,
-            "active_factor": target["active_factor"],
-        },
+        "burned": burned,
         "target": target,
         "meals": [{k: m[k] for k in ("id", "eaten_at", "name", *nutrition.MACROS, "confidence")} for m in meals],
         "nutrients": nutrition.nutrient_totals(meals),
     }
-    if resting is None:
-        out["problem"] = "Нет данных Garmin о расходе за этот день, баланс посчитать нельзя."
+    if burned["source"] is None:
+        out["problem"] = (
+            "Нет данных Garmin о расходе за этот день и не задана дневная норма расхода (daily_burn_kcal). "
+            "Еда записана, но остаток и баланс посчитать не из чего."
+        )
+        if in_progress:
+            out["remaining"] = {"kcal": None, **_remaining_macros(target, eaten, None)}
         return out
 
-    spent = resting + (active or 0) * target["active_factor"]
+    spent = burned["total_kcal_used"]
     allowance = spent + target["kcal_delta"]
-    out["burned"]["total_kcal_used"] = round(spent)
     out["allowance_kcal"] = round(allowance)
     if in_progress:
-        out["remaining"] = {
-            "kcal": round(allowance - eaten["kcal"]),
-            **_remaining_macros(target, eaten, allowance),
-        }
+        out["remaining"] = {"kcal": round(allowance - eaten["kcal"]), **_remaining_macros(target, eaten, allowance)}
     else:
         balance = round(eaten["kcal"] - spent)
         out["balance_kcal"] = balance
@@ -90,23 +88,55 @@ def day_balance(db: Database, user: dict[str, Any], day: date) -> dict[str, Any]
     return out
 
 
-def _remaining_macros(target: dict[str, Any], eaten: dict[str, float], allowance: float) -> dict[str, float | None]:
+def _burned(db: Database, user_id: str, day: date, target: dict[str, Any], in_progress: bool) -> dict[str, Any]:
+    """Расход за день: по часам Garmin, а без них по дневной норме, которую задал человек."""
+    iso = day.isoformat()
+    calories = _calories(db.daily(user_id, "summary", iso, iso).get(iso))
+    active, resting, basis = calories.get("burnedActive"), calories.get("burnedResting"), "reported"
+    if in_progress:
+        resting, basis = full_day_resting(db, user_id, day, resting)
+    if resting is not None:
+        return {
+            "source": "garmin",
+            "resting_kcal": resting,
+            "resting_basis": basis,
+            "active_kcal_garmin": active,
+            "active_factor": target["active_factor"],
+            "total_kcal_used": round(resting + (active or 0) * target["active_factor"]),
+        }
+    if target["daily_burn_kcal"] is not None:
+        return {"source": "daily_burn", "total_kcal_used": round(target["daily_burn_kcal"])}
+    return {"source": None}
+
+
+ACTIVITY_LEVELS = {"sedentary": 1.2, "light": 1.375, "moderate": 1.55, "high": 1.725, "very_high": 1.9}
+
+
+def estimate_burn(sex: str, age: int, height_cm: float, weight_kg: float, activity: str) -> dict[str, int]:
+    """Формула Миффлина — Сан-Жеора, умноженная на обычный коэффициент активности."""
+    resting = 10 * weight_kg + 6.25 * height_cm - 5 * age + (5 if sex == "male" else -161)
+    return {"resting_kcal": round(resting), "daily_burn_kcal": round(resting * ACTIVITY_LEVELS[activity])}
+
+
+def _remaining_macros(
+    target: dict[str, Any], eaten: dict[str, float], allowance: float | None
+) -> dict[str, float | None]:
     protein, fat, carbs = target["protein_g"], target["fat_g"], target["carbs_g"]
-    if carbs is None and protein is not None and fat is not None:
+    if carbs is None and None not in (protein, fat, allowance):
         carbs = max(0, (allowance - protein * 4 - fat * 9) / 4)  # углеводы забирают остаток калорий
     goals = {"protein_g": protein, "fat_g": fat, "carbs_g": carbs}
     return {k: None if goal is None else round(goal - eaten[k], 1) for k, goal in goals.items()}
 
 
 def weights(db: Database, user_id: str, start: str, end: str) -> dict[str, float]:
-    """Последнее взвешивание каждого дня в килограммах."""
-    out = {}
+    """Последнее взвешивание каждого дня в килограммах. Весы Garmin важнее записи из чата."""
+    out = {d: p["weight_kg"] for d, p in db.daily(user_id, "weight_manual", start, end).items()}
     for day, payload in db.daily(user_id, "weight", start, end).items():
         value = (payload.get("latestWeight") or {}).get("weight") or payload.get("maxWeight")
         if value:
             # Спецификация обещает килограммы, а на практике приходят граммы. Различить их легко.
             out[day] = round(value / 1000 if value > 1000 else value, 2)
-    return out
+    return dict(sorted(out.items()))
 
 
 def slope(points: list[tuple[float, float]]) -> float:
@@ -122,7 +152,7 @@ def period(db: Database, user: dict[str, Any], start: date, end: date) -> dict[s
     full = [b for b in balances if b["meals"] and "balance_kcal" in b]
     kilos = weights(db, user["id"], str(start), str(end))
     out: dict[str, Any] = {
-        "from": str(start), "to": str(end), "days": len(days), "days_with_food_and_garmin": len(full),
+        "from": str(start), "to": str(end), "days": len(days), "days_counted": len(full),
         "daily": [
             {"day": b["day"], "eaten_kcal": b["eaten"]["kcal"] if b["meals"] else None,
              "spent_kcal": b["burned"].get("total_kcal_used"),
@@ -139,25 +169,30 @@ def period(db: Database, user: dict[str, Any], start: date, end: date) -> dict[s
     if len(kilos) >= 2:
         points = [((date.fromisoformat(d) - start).days, kg) for d, kg in kilos.items()]
         out["weight_trend_kg_per_week"] = round(slope(points) * 7, 2)
-    out["active_factor_estimate"] = _estimate_factor(days, full, kilos, start)
+    out["real_spend_estimate"] = _estimate_spend(days, balances, kilos, start)
     return out
 
 
-def _estimate_factor(days: list[date], full: list[dict], kilos: dict[str, float], start: date) -> dict[str, Any]:
-    """Сравнить съеденное с изменением веса и понять, насколько часы завышают активные калории."""
-    if len(days) < 21 or len(full) < 0.8 * len(days) or len(kilos) < 6:
+def _estimate_spend(days: list[date], balances: list[dict], kilos: dict[str, float], start: date) -> dict[str, Any]:
+    """Настоящий расход по съеденному и изменению веса. Из него следует поправка к часам или новая норма."""
+    fed = [b for b in balances if b["meals"]]
+    if len(days) < 21 or len(fed) < 0.8 * len(days) or len(kilos) < 6:
         return {"ready": False, "need": "от 21 дня, еда записана минимум в 80% дней, от 6 взвешиваний"}
     points = [((date.fromisoformat(d) - start).days, kg) for d, kg in kilos.items()]
     if points[-1][0] - points[0][0] < 14:
         return {"ready": False, "need": "взвешивания должны охватывать хотя бы 14 дней"}
-    active = mean(b["burned"]["active_kcal_garmin"] or 0 for b in full)
-    if active < 100:
-        return {"ready": False, "need": "в среднем от 100 активных ккал в день"}
-    real_spend = mean(b["eaten"]["kcal"] for b in full) - slope(points) * KCAL_PER_KG
-    factor = (real_spend - mean(b["burned"]["resting_kcal"] for b in full)) / active
-    return {
+    real = mean(b["eaten"]["kcal"] for b in fed) - slope(points) * KCAL_PER_KG
+    out = {
         "ready": True,
-        "suggested_active_factor": round(min(1.5, max(0.0, factor)), 2),
-        "real_daily_spend_kcal": round(real_spend),
+        "real_daily_spend_kcal": round(real),
         "note": "Грубая оценка: на неё влияют пропуски в дневнике и колебания воды в теле.",
     }
+    watch = [b["burned"] for b in fed if b["burned"]["source"] == "garmin"]
+    if len(watch) >= 0.8 * len(fed):
+        active = mean(b["active_kcal_garmin"] or 0 for b in watch)
+        if active >= 100:
+            factor = (real - mean(b["resting_kcal"] for b in watch)) / active
+            out["suggested_active_factor"] = round(min(1.5, max(0.0, factor)), 2)
+    else:
+        out["suggested_daily_burn_kcal"] = round(real)
+    return out
