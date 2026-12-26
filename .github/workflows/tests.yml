@@ -1,0 +1,23 @@
+name: tests
+# Сервер ставит только те коммиты, на которых прошло задание tests (см. deploy/update.sh)
+on:
+  push:
+    branches: [claude/project-thread-qgcq6z]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -e '.[dev]'
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: shellcheck deploy/*.sh
+      - run: pytest
+      - run: docker build .
