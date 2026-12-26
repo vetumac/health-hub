@@ -13,6 +13,9 @@ MCP-сервер для Claude. Он собирает данные Garmin, ве�
 
 Нужны дроплет с Docker, открытые порты 80 и 443 и домен, который на него указывает.
 
+На дроплете с Ubuntu шаг 2, кроме данных Google, делает скрипт [deploy/install.sh](deploy/install.sh): поменяйте в нём `DOMAIN` и запустите от root.
+Потом `hh-garmin` проверит Garmin, а `hh-setup` спросит почту и данные Google и запустит сервер.
+
 1. **Google.** В [Google Cloud](https://console.cloud.google.com/) создайте проект и включите Google Drive API.
    - Экран согласия: тип External, доступы `openid`, `email`, `drive.file`.
    - Переведите приложение в статус **In production**. В статусе Testing доступ к Диску пропадает через 7 дней.
