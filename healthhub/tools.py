@@ -14,8 +14,9 @@ from pydantic import Field
 
 from . import backup, balance, nutrition
 from .auth import LINK_TTL, Auth
+from .catalog import DETAILED, SNAPSHOTS
 from .config import Config
-from .db import Database
+from .db import Database, unpack
 from .garmin import GarminError
 from .google import GoogleError
 from .sync import Sync
@@ -49,7 +50,14 @@ REMOVE = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent
 Day = Annotated[date, Field(description="Дата ГГГГ-ММ-ДД")]
 Source = Literal["photo", "description", "weighed", "label"]
 Confidence = Literal["low", "medium", "high"]
-Kind = Literal["summary", "sleep", "hrv", "weight", "heart_rate"]
+Kind = Literal[
+    "summary", "sleep", "hrv", "weight", "stress", "steps", "hydration", "vo2max", "weight_goal", "wellness_activity",
+    "fitness_age", "body_battery", "heart_rate", "hrv_detail", "spo2", "sleep_detail", "food_log", "menstrual_day",
+    "menstrual_summary", "day_summary", "profile_settings", "heart_rate_zones", "activity_types",
+]  # fmt: skip
+# Сколько дней отдавать за раз: подробные ряды объёмные. Остальное — до 92 дней.
+KIND_DAYS = {"heart_rate": 3, "hrv_detail": 3, "body_battery": 7, "sleep_detail": 1, "spo2": 7, "food_log": 7,
+             "menstrual_day": 31, "menstrual_summary": 31, "day_summary": 14}  # fmt: skip
 SLEEP_FIELDS = (
     "sleepTimeSeconds", "napTimeSeconds", "deepSleepSeconds", "lightSleepSeconds", "remSleepSeconds",
     "awakeSleepSeconds", "sleepStartTimestampLocal", "sleepEndTimestampLocal", "averageRespirationValue",
@@ -195,13 +203,25 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
     def get_health_data(kind: Kind, start: Day, end: Day) -> dict[str, Any]:
         """Данные Garmin по дням.
 
-        summary — шаги, калории, пульс, стресс, Body Battery, вода, дыхание, кислород; sleep — сон;
-        hrv — вариабельность пульса; weight — вес, в том числе записанный в чате; heart_rate — ряд пульса за день (не
-        больше 3 дней).
+        Сначала бери summary: шаги, калории, пульс, стресс, Body Battery, вода, дыхание.
+        По дням, до 92 дней: sleep — сон; hrv — вариабельность пульса; weight — вес, в том числе записанный в чате;
+        stress — минуты по уровням стресса; steps; hydration; vo2max; weight_goal; fitness_age — раз в неделю;
+        wellness_activity — дыхательные практики и Health Snapshot.
+        Подробно: sleep_detail — фазы и ряды одной ночи (1 день); heart_rate и hrv_detail (3 дня);
+        body_battery, spo2 и food_log (7 дней); day_summary (14 дней); menstrual_day и menstrual_summary (31 день).
+        food_log — дневник еды из Garmin. В баланс он не входит, не складывай его с едой из Health Hub.
+        Без дат, последнее значение до end: profile_settings, heart_rate_zones, activity_types.
         """
-        check_range(start, end, 3 if kind == "heart_rate" else 92)
+        check_range(start, end, KIND_DAYS.get(kind, 92))
         user = me()
-        rows = db.daily(user["id"], kind, str(start), str(end))
+        if kind in SNAPSHOTS:
+            row = db.one("SELECT day, payload FROM garmin_daily WHERE user_id = ? AND kind = ? AND day <= ? "
+                         "ORDER BY day DESC LIMIT 1", user["id"], kind, str(end))  # fmt: skip
+            return {"kind": kind, "days": {row["day"]: json.loads(row["payload"])} if row else {}}
+        if kind in DETAILED:
+            rows = db.detail(user["id"], kind, str(start), str(end))
+        else:
+            rows = db.daily(user["id"], kind, str(start), str(end))
         if kind == "sleep":
             rows = {d: {k: p[k] for k in SLEEP_FIELDS if p.get(k) is not None} for d, p in rows.items()}
         elif kind == "weight":
@@ -213,7 +233,7 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
     def get_activities(
         start: Day,
         end: Day,
-        activity_id: Annotated[int | None, Field(description="Одна тренировка со всеми полями")] = None,
+        activity_id: Annotated[int | None, Field(description="Одна тренировка со всеми полями и планом")] = None,
     ) -> dict[str, Any]:
         """Тренировки за период до 366 дней. Их калории уже входят в активные калории дня."""
         user = me()
@@ -221,7 +241,13 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
             row = db.one("SELECT payload FROM activities WHERE user_id = ? AND id = ?", user["id"], activity_id)
             if row is None:
                 raise ToolError("Такой тренировки нет")
-            return {"activity": json.loads(row["payload"])}
+            extra = {
+                name: unpack(found["payload"])
+                for name, kind in (("detail", "activity_detail"), ("workouts", "activity_workouts"))
+                if (found := db.one("SELECT payload FROM garmin_detail WHERE user_id = ? AND kind = ? AND key = ? "
+                                    "AND payload IS NOT NULL", user["id"], kind, str(activity_id)))
+            }  # fmt: skip
+            return {"activity": json.loads(row["payload"]), **extra}
         check_range(start, end, 366)
         out = []
         for row in db.all("SELECT payload FROM activities WHERE user_id = ? AND day BETWEEN ? AND ? "

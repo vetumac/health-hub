@@ -4,6 +4,7 @@ import json
 import sqlite3
 import threading
 import time
+import zlib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -84,7 +85,26 @@ CREATE TABLE IF NOT EXISTS garmin_daily (
   day TEXT NOT NULL,
   payload TEXT NOT NULL,
   fetched_at REAL NOT NULL,
+  changed_at REAL,
   PRIMARY KEY (user_id, kind, day)
+);
+CREATE TABLE IF NOT EXISTS garmin_detail (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  key TEXT NOT NULL,
+  day TEXT NOT NULL,
+  payload BLOB,
+  fetched_at REAL NOT NULL,
+  changed_at REAL NOT NULL DEFAULT 0,
+  retry_at REAL,
+  PRIMARY KEY (user_id, kind, key)
+);
+CREATE INDEX IF NOT EXISTS garmin_detail_day ON garmin_detail (user_id, day);
+CREATE TABLE IF NOT EXISTS detail_copies (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  month TEXT NOT NULL,
+  uploaded_at REAL NOT NULL,
+  PRIMARY KEY (user_id, month)
 );
 CREATE TABLE IF NOT EXISTS activities (
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -93,6 +113,7 @@ CREATE TABLE IF NOT EXISTS activities (
   payload TEXT NOT NULL,
   fit_state TEXT NOT NULL DEFAULT 'pending',
   fit_drive_id TEXT,
+  changed_at REAL,
   PRIMARY KEY (user_id, id)
 );
 CREATE INDEX IF NOT EXISTS activities_day ON activities (user_id, day);
@@ -104,9 +125,19 @@ CREATE TABLE IF NOT EXISTS history (
   done INTEGER NOT NULL DEFAULT 0,
   error TEXT,
   retry_at REAL NOT NULL DEFAULT 0,
+  finished_at REAL,
+  pass INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (user_id, stream)
 );
 """
+
+
+def pack(payload: Any) -> bytes:
+    return zlib.compress(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode())
+
+
+def unpack(blob: bytes) -> Any:
+    return json.loads(zlib.decompress(blob))
 
 
 class Database:
@@ -122,9 +153,29 @@ class Database:
 
     def _migrate(self) -> None:
         """Добавить колонки, которых не было в базах, созданных прежними версиями."""
-        columns = {r["name"] for r in self._conn.execute("PRAGMA table_info(targets)")}
-        if "daily_burn_kcal" not in columns:
-            self._conn.execute("ALTER TABLE targets ADD COLUMN daily_burn_kcal REAL")
+        added = [self._add_column(*c) for c in (
+            ("targets", "daily_burn_kcal", "REAL"),
+            ("garmin_daily", "changed_at", "REAL"),
+            ("activities", "changed_at", "REAL"),
+            ("history", "finished_at", "REAL"),
+            ("history", "pass", "INTEGER NOT NULL DEFAULT 0"),
+        )]  # fmt: skip
+        if added[1]:
+            # Разделов стало больше: прежнего стартового лимита в 40 запросов хватало только на свежие данные.
+            self._conn.execute("UPDATE users SET garmin_budget = MAX(garmin_budget, 120)")
+        for row in self._conn.execute("SELECT * FROM garmin_daily WHERE kind = 'heart_rate'").fetchall():
+            self._conn.execute(
+                "INSERT OR IGNORE INTO garmin_detail (user_id, kind, key, day, payload, fetched_at) "
+                "VALUES (?, 'heart_rate', ?, ?, ?, ?)",
+                (row["user_id"], row["day"], row["day"], pack(json.loads(row["payload"])), row["fetched_at"]),
+            )
+        self._conn.execute("DELETE FROM garmin_daily WHERE kind = 'heart_rate'")
+
+    def _add_column(self, table: str, name: str, kind: str) -> bool:
+        if name in {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})")}:
+            return False
+        self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+        return True
 
     def close(self) -> None:
         self._conn.close()
@@ -169,11 +220,35 @@ class Database:
         self.run(f"UPDATE users SET {assignments} WHERE id = ?", *fields.values(), user_id)
 
     def put_daily(self, user_id: str, kind: str, day: str, payload: Any) -> None:
+        now = time.time()
         self.run(
-            "INSERT INTO garmin_daily VALUES (?, ?, ?, ?, ?) ON CONFLICT (user_id, kind, day) "
-            "DO UPDATE SET payload = excluded.payload, fetched_at = excluded.fetched_at",
-            user_id, kind, day, json.dumps(payload, ensure_ascii=False), time.time(),
+            "INSERT INTO garmin_daily (user_id, kind, day, payload, fetched_at, changed_at) VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (user_id, kind, day) DO UPDATE SET "
+            "changed_at = CASE WHEN payload = excluded.payload THEN changed_at ELSE excluded.changed_at END, "
+            "payload = excluded.payload, fetched_at = excluded.fetched_at",
+            user_id, kind, day, json.dumps(payload, ensure_ascii=False, sort_keys=True), now, now,
         )  # fmt: skip
+
+    def put_detail(self, user_id: str, kind: str, key: str, day: str, payload: Any, retry_at: float | None = None):
+        """Сохранить объёмный раздел. Без payload — отметка, что спрашивали и данных нет."""
+        now = time.time()
+        self.run(
+            "INSERT INTO garmin_detail (user_id, kind, key, day, payload, fetched_at, changed_at, retry_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (user_id, kind, key) DO UPDATE SET "
+            "changed_at = CASE WHEN payload IS excluded.payload THEN changed_at ELSE excluded.changed_at END, "
+            "day = excluded.day, payload = excluded.payload, fetched_at = excluded.fetched_at, "
+            "retry_at = excluded.retry_at",
+            user_id, kind, key, day, None if payload is None else pack(payload), now, now, retry_at,
+        )  # fmt: skip
+
+    def detail(self, user_id: str, kind: str, start: str, end: str) -> dict[str, Any]:
+        """Объёмный раздел по дням, а для тренировок по их номерам."""
+        rows = self.all(
+            "SELECT key, payload FROM garmin_detail WHERE user_id = ? AND kind = ? AND day BETWEEN ? AND ? "
+            "AND payload IS NOT NULL ORDER BY day",
+            user_id, kind, start, end,
+        )  # fmt: skip
+        return {r["key"]: unpack(r["payload"]) for r in rows}
 
     def daily(self, user_id: str, kind: str, start: str, end: str) -> dict[str, dict[str, Any]]:
         rows = self.all(

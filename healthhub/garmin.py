@@ -8,11 +8,13 @@ from typing import Any
 
 import httpx
 
+from .catalog import ITEMS, RANGES, SNAPSHOTS, by_day
 from .db import Database
 
 TOKEN_PATH = "/personalapitoken-service/personal-api/personal-api-key/token"
 KEY_PAGE = "https://connect.garmin.com/app/settings/personalApiToken"
 MAX_FILE = 64 * 1024 * 1024
+MIN_BUDGET = 45  # меньше не хватит даже на свежие данные
 
 
 class GarminError(Exception):
@@ -60,7 +62,7 @@ class Garmin:
             return
         budget = user["garmin_budget"]
         if user["budget_used"] >= budget - 5:
-            budget = max(budget, min(self.max_budget, budget * 5 // 4))
+            budget = max(budget, min(self.max_budget, budget * 3 // 2))
         self.db.update_user(user_id, budget_day=day, budget_used=0, garmin_budget=budget)
 
     def _spend(self, user_id: str) -> None:
@@ -74,10 +76,14 @@ class Garmin:
             wait = float(response.headers.get("retry-after", ""))
         except ValueError:
             wait = 6 * 3600
+        user, now = self.db.user(user_id), time.time()
+        if wait <= 300:
+            # Короткая пауза означает слишком частые запросы, а не исчерпанные сутки: суточный лимит не снижаем.
+            self.db.update_user(user_id, garmin_retry_at=now + 300, history_retry_at=now + 1800,
+                                garmin_error="Garmin попросил короткую паузу")  # fmt: skip
+            return LimitReached("Garmin попросил короткую паузу, сервер скоро продолжит")
         wait = min(max(wait, 900), 86_400)
-        user = self.db.user(user_id)
-        budget = max(20, int(user["budget_used"] * 0.7)) if user else 20
-        now = time.time()
+        budget = max(MIN_BUDGET, int(user["budget_used"] * 0.7)) if user else MIN_BUDGET
         self.db.update_user(
             user_id,
             garmin_budget=min(user["garmin_budget"], budget) if user else budget,
@@ -124,13 +130,15 @@ class Garmin:
         self.db.update_user(user_id, garmin_token=self.db.encrypt(token), garmin_token_exp=expires, garmin_error=None)
         return token
 
-    async def _get(self, user_id: str, path: str, params: dict[str, Any] | None = None) -> httpx.Response:
+    async def _get(
+        self, user_id: str, path: str, params: dict[str, Any] | None = None, *, accept: str = "application/json"
+    ) -> httpx.Response:
         for attempt in range(2):
             token = await self._token(user_id, fresh=attempt > 0)
             self._spend(user_id)
             try:
                 response = await self.http.get(
-                    self.base_url + path, params=params, headers={"Authorization": f"Bearer {token}"}
+                    self.base_url + path, params=params, headers={"Authorization": f"Bearer {token}", "Accept": accept}
                 )
             except httpx.HTTPError as e:
                 raise Unavailable("Garmin не отвечает") from e
@@ -151,31 +159,31 @@ class Garmin:
         except ValueError as e:
             raise Unavailable("Garmin вернул нечитаемый ответ") from e
 
-    async def summaries(self, user_id: str, start: str, end: str) -> dict[str, Any]:
-        body = await self._json(user_id, "/usersummary-service/v2/dailysummaries", {"startDate": start, "endDate": end})
-        rows = body.get("data") if isinstance(body, dict) else body
-        return {r["calendarDate"]: r for r in rows or [] if r.get("calendarDate")}
+    async def days(self, user_id: str, kind: str, start: str, end: str) -> dict[str, Any]:
+        """Раздел за период, разложенный по дням."""
+        return by_day(kind, await self._json(user_id, *RANGES[kind].request(start, end)))
 
-    async def sleep(self, user_id: str, start: str, end: str) -> dict[str, Any]:
-        rows = await self._json(
-            user_id, "/sleep-service/sleep/dailySleepSummariesByDate", {"startDate": start, "endDate": end}
-        )
-        # Без измерений Garmin отдаёт пустую заготовку дня.
-        return {r["calendarDate"]: r for r in rows or [] if r.get("calendarDate") and r.get("sleepTimeSeconds")}
+    async def item(self, user_id: str, kind: str, key: str, today: str) -> Any:
+        """Один день или одна тренировка. None — данных нет."""
+        try:
+            body = await self._json(user_id, *ITEMS[kind].request(key, today))
+        except Unavailable as e:
+            if e.status != 404:
+                raise
+            return None
+        return body if ITEMS[kind].filled(body) else None
 
-    async def hrv(self, user_id: str, start: str, end: str) -> dict[str, Any]:
-        body = await self._json(user_id, f"/hrv-service/hrv/daily/{start}/{end}")
-        return {r["calendarDate"]: r for r in (body or {}).get("hrvSummaries") or [] if r.get("calendarDate")}
+    async def activity_exists(self, user_id: str, activity_id: int) -> bool:
+        try:
+            await self._json(user_id, *ITEMS["activity_detail"].request(str(activity_id), ""))
+        except Unavailable as e:
+            if e.status == 404:
+                return False
+            raise
+        return True
 
-    async def weight(self, user_id: str, start: str, end: str) -> dict[str, Any]:
-        body = await self._json(user_id, f"/weight-service/weight/range/{start}/{end}", {"includeAll": "true"})
-        rows = (body or {}).get("dailyWeightSummaries") or []
-        return {r["summaryDate"]: r for r in rows if r.get("summaryDate")}
-
-    async def heart_rate(self, user_id: str, start: str, end: str) -> dict[str, Any]:
-        """Ряд пульса за один день (start и end совпадают)."""
-        body = await self._json(user_id, "/wellness-service/wellness/dailyHeartRate", {"date": start})
-        return {start: body} if body and body.get("heartRateValues") else {}
+    async def snapshot(self, user_id: str, kind: str) -> Any:
+        return await self._json(user_id, SNAPSHOTS[kind])
 
     async def activities(self, user_id: str, offset: int, limit: int) -> list[dict[str, Any]]:
         body = await self._json(
@@ -184,7 +192,8 @@ class Garmin:
         return [a for a in body or [] if a.get("activityId") and a.get("startTimeLocal")]
 
     async def activity_file(self, user_id: str, activity_id: int) -> bytes:
-        content = (await self._get(user_id, f"/download-service/files/activity/{activity_id}")).content
+        path = f"/download-service/files/activity/{activity_id}"
+        content = (await self._get(user_id, path, accept="*/*")).content
         if len(content) > MAX_FILE:
             raise Unavailable("Файл тренировки слишком большой")
         return content
