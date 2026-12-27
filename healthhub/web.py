@@ -4,6 +4,7 @@ import html
 import logging
 import secrets
 import time
+from datetime import UTC, datetime
 from zoneinfo import available_timezones
 
 from starlette.requests import Request
@@ -17,6 +18,7 @@ from .db import Database
 from .garmin import KEY_PAGE, Garmin, GarminError, KeyRejected
 from .google import DRIVE_SCOPE, Google, GoogleError
 from .sync import Sync
+from .version import COMMIT
 
 log = logging.getLogger(__name__)
 
@@ -37,6 +39,7 @@ class Web:
     def __init__(self, config: Config, db: Database, auth: Auth, google: Google, garmin: Garmin, sync: Sync):
         self.config, self.db, self.auth = config, db, auth
         self.google, self.garmin, self.sync = google, garmin, sync
+        self.started_at = datetime.now(UTC).isoformat(timespec="seconds")
         self.cookie = "__Host-login" if config.secure else "login"
 
     def routes(self) -> list[Route]:
@@ -72,7 +75,10 @@ class Web:
 
     async def health(self, request: Request) -> Response:
         self.db.one("SELECT 1")
-        return JSONResponse({"status": "ok"})
+        return JSONResponse(
+            {"status": "ok", "version": COMMIT and COMMIT[:7], "started_at": self.started_at},
+            headers={"Cache-Control": "no-store"},
+        )
 
     # --- открытые страницы, адреса которых указаны в настройках Google ---
 
