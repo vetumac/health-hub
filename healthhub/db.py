@@ -163,6 +163,9 @@ CREATE TABLE IF NOT EXISTS history (
 """
 
 
+NO_CEILING = 100_000  # запросов в сутки: при обычном темпе столько не набирается
+
+
 def pack(payload: Any) -> bytes:
     return zlib.compress(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode())
 
@@ -184,7 +187,7 @@ class Database:
 
     def _migrate(self) -> None:
         """Добавить колонки, которых не было в базах, созданных прежними версиями."""
-        added = [self._add_column(*c) for c in (
+        for column in (
             ("targets", "daily_burn_kcal", "REAL"),
             ("garmin_daily", "changed_at", "REAL"),
             ("activities", "changed_at", "REAL"),
@@ -198,10 +201,16 @@ class Database:
             ("meals", "created_at", "REAL"),
             ("users", "parent_id", "TEXT REFERENCES users(id) ON DELETE SET NULL"),
             ("targets", "norm_kcal", "REAL"),
-        )]  # fmt: skip
-        if added[1]:
-            # Разделов стало больше: прежнего стартового лимита в 40 запросов хватало только на свежие данные.
-            self._conn.execute("UPDATE users SET garmin_budget = MAX(garmin_budget, 120)")
+        ):
+            self._add_column(*column)
+        if self._conn.execute("PRAGMA user_version").fetchone()[0] < 1:
+            # Прежние версии сами держали 120–500 запросов в сутки. Снимаем этот потолок и его паузы один раз.
+            self._conn.execute("UPDATE users SET garmin_budget = ?, history_retry_at = 0", (NO_CEILING,))
+            self._conn.execute(
+                "UPDATE users SET garmin_retry_at = 0, garmin_error = NULL WHERE garmin_error LIKE 'Суточный лимит%' "
+                "OR garmin_error LIKE 'Garmin попросил%' OR garmin_error LIKE 'Garmin ограничил число%'"
+            )
+            self._conn.execute("PRAGMA user_version = 1")
         for row in self._conn.execute("SELECT * FROM garmin_daily WHERE kind = 'heart_rate'").fetchall():
             self._conn.execute(
                 "INSERT OR IGNORE INTO garmin_detail (user_id, kind, key, day, payload, fetched_at) "

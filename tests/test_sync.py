@@ -1,18 +1,32 @@
+import asyncio
 import gzip
 import json
+import time
 from datetime import UTC, datetime, timedelta
 
+import httpx
 import pytest
 from conftest import FIRST_DAY
 
 from healthhub import backup
 from healthhub.catalog import ITEMS, RANGES, SNAPSHOTS
-from healthhub.sync import Sync
+from healthhub.db import NO_CEILING
+
+
+@pytest.fixture
+def naps(monkeypatch):
+    """Паузы клиента Garmin без настоящего ожидания."""
+    slept = []
+
+    async def nap(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr("healthhub.garmin.sleep", nap)
+    return slept
 
 
 def load_all(hub, limit=1500):
     user_id = hub.user()["id"]
-    hub.db.update_user(user_id, garmin_budget=10_000)
     for _ in range(limit):
         if not hub.run(hub.sync.history_step, user_id):
             return
@@ -48,23 +62,78 @@ def test_one_broken_section_does_not_block_history(hub, world):
     assert history["hrv"]["done"] and history["fit"]["saved"] == 59
 
 
-def test_tick_respects_daily_budget(hub, world):
+def test_history_loads_in_one_go_and_yields_to_fresh_data(hub, world):
     hub.connect()
     user_id = hub.user()["id"]
-    for _ in range(200):
-        hub.run(hub.sync.tick, user_id)
-    user = hub.user()
-    assert user["last_sync_at"] > 0
-    assert user["budget_used"] <= user["garmin_budget"] - Sync.reserve(datetime.now(UTC)) + 1
+
+    async def scenario():
+        hub.sync.keep_loading(user_id)
+        task = hub.sync.loading[user_id]
+        while len(world.garmin_paths()) < 30:
+            await asyncio.sleep(0)
+        await hub.sync.refresh(user_id)
+        assert not task.done()  # свежая сводка не ждала конца загрузки
+        hub.sync.keep_loading(user_id)
+        assert hub.sync.loading[user_id] is task
+        await task
+
+    hub.run(scenario)
+    assert hub.user()["budget_used"] > 400
+    progress = hub.sync.progress(user_id)
+    assert progress["history_minutes_left"] == 0 and progress["history"]["fit"]["saved"] == 59
 
 
-def test_budget_grows_only_after_full_quiet_day(hub):
+def test_closing_access_stops_loading(hub, world):
     hub.connect()
     user_id = hub.user()["id"]
-    hub.db.update_user(user_id, budget_day="2026-01-01", budget_used=117)
-    assert hub.sync.garmin.remaining(user_id) == 180
+
+    async def scenario():
+        hub.sync.keep_loading(user_id)
+        task = hub.sync.loading[user_id]
+        await asyncio.sleep(0)
+        schedule = asyncio.create_task(hub.sync.forever(lambda email: False))
+        await asyncio.wait([task])
+        assert task.cancelled()
+        schedule.cancel()
+        await asyncio.wait([schedule])
+
+    hub.run(scenario)
+
+
+def test_ceiling_after_refusal_limits_history_only(hub, world):
+    hub.connect()
+    user_id = hub.user()["id"]
+    today = datetime.now(UTC).date().isoformat()
+    hub.db.update_user(user_id, garmin_budget=100, budget_day=today, budget_used=0)
+    hub.run(hub.sync.load_history, user_id)
+    assert hub.user()["budget_used"] <= 100
+    hub.db.update_user(user_id, budget_used=100)
+    before = len(world.garmin_paths())
+    hub.run(hub.sync.load_history, user_id)
+    assert len(world.garmin_paths()) == before
+    hub.run(hub.sync.refresh, user_id)
+    assert len(world.garmin_paths()) == before + 1
+
+
+def test_ceiling_grows_only_after_full_quiet_day(hub):
+    hub.connect()
+    user_id = hub.user()["id"]
+    hub.db.update_user(user_id, garmin_budget=120, budget_day="2026-01-01", budget_used=90)
+    assert hub.sync.garmin.remaining(user_id) == 240
     hub.db.update_user(user_id, budget_day="2026-01-01", budget_used=20)
-    assert hub.sync.garmin.remaining(user_id) == 180
+    assert hub.sync.garmin.remaining(user_id) == 240
+
+
+def test_requests_keep_the_pace(hub, naps):
+    hub.connect()
+    user_id = hub.user()["id"]
+    hub.sync.garmin.base_interval = 1.0
+
+    async def together():
+        await asyncio.gather(*(hub.sync.garmin.snapshot(user_id, "profile_settings") for _ in range(4)))
+
+    hub.run(together)
+    assert [round(n) for n in naps] == [1, 2, 3]
 
 
 def test_429_pauses_requests(hub, world):
@@ -216,13 +285,57 @@ def test_broken_item_section_pauses_and_keeps_others(hub, world):
     assert history["sleep_detail"]["done"]
 
 
-def test_short_pause_does_not_cut_daily_budget(hub, world):
+@pytest.mark.parametrize(
+    "answer",
+    [
+        httpx.Response(429, headers={"retry-after": "20"}),
+        httpx.Response(429, json={"limit": 100, "retryInSeconds": 20}),
+    ],
+)
+def test_short_pause_is_waited_out(hub, world, naps, answer):
+    hub.connect()
+    world.once = [answer, answer]
+    hub.run(hub.sync.refresh, hub.user()["id"])
+    user = hub.user()
+    assert naps[:2] == [21, 21] and user["last_sync_at"] > 0
+    assert user["garmin_retry_at"] == 0 and user["garmin_budget"] == NO_CEILING
+    assert hub.sync.garmin.interval(user["id"]) > 0.1  # темп стал реже
+
+
+def test_endless_short_pauses_stop_requests_for_minutes(hub, world, naps):
+    hub.connect()
+    world.status["dailysummaries"] = (429, {"retry-after": "1"})
+    hub.run(hub.sync.tick, hub.user()["id"])
+    user = hub.user()
+    assert sum("dailysummaries" in p for p in world.garmin_paths()) == 4
+    assert 200 < user["garmin_retry_at"] - time.time() <= 300 and user["garmin_budget"] == NO_CEILING
+
+
+def test_second_long_refusal_of_the_day_sets_ceiling(hub, world, naps):
     hub.connect()
     user_id = hub.user()["id"]
-    world.status["dailysummaries"] = (429, {"retry-after": "20"})
+    world.status["dailysummaries"] = 429
+    hub.db.update_user(user_id, budget_day=datetime.now(UTC).date().isoformat(), budget_used=999)
     hub.run(hub.sync.tick, user_id)
     user = hub.user()
-    assert user["garmin_budget"] == hub.config.garmin_daily_budget and user["garmin_retry_at"] > 0
+    assert user["garmin_retry_at"] - time.time() <= 1800 and user["garmin_budget"] == NO_CEILING
+    hub.db.update_user(user_id, garmin_retry_at=0)
+    hub.run(hub.sync.tick, user_id)
+    user = hub.user()
+    assert user["garmin_retry_at"] - time.time() > 5 * 3600 and user["garmin_budget"] == 700
+
+
+def test_single_outage_does_not_postpone_section(hub, world, naps):
+    hub.connect()
+    user_id = hub.user()["id"]
+    hub.sync.start_history(user_id)
+    world.once = [httpx.Response(503)]
+    hub.run(hub.sync.history_step, user_id)
+    assert naps == [5] and hub.db.one("SELECT error FROM history WHERE stream = 'summary'")["error"] is None
+    world.once = [httpx.Response(503), httpx.Response(503)]
+    hub.run(hub.sync.history_step, user_id)
+    row = hub.db.one("SELECT error, retry_at FROM history WHERE error IS NOT NULL")
+    assert "503" in row["error"] and row["retry_at"] - time.time() <= 3600
 
 
 def test_every_kind_is_readable(hub):

@@ -32,6 +32,7 @@ class World:
 
     def __init__(self):
         self.calls, self.status = [], {}
+        self.once = []  # готовые ответы Garmin на ближайшие запросы, кроме выдачи токена
         self.email, self.verified, self.scope = "owner@example.com", True, f"openid email {DRIVE_SCOPE}"
         self.files, self.uploads = {}, {}
         self.drive_ok = True
@@ -41,6 +42,8 @@ class World:
     def handle(self, request):
         url, path = request.url, request.url.path
         self.calls.append((request.method, url.host, path, dict(url.params), dict(request.headers)))
+        if self.once and "garmin" in url.host and not path.endswith("/token"):
+            return self.once.pop(0)
         for part, status in self.status.items():
             if part in path:
                 code, headers = status if isinstance(status, tuple) else (status, {})
@@ -249,7 +252,8 @@ def world():
 
 @pytest.fixture
 def hub(tmp_path, world):
-    config = Config("https://hub.test", "owner@example.com", "gid", "gsecret", Fernet.generate_key().decode(), tmp_path)
+    config = Config("https://hub.test", "owner@example.com", "gid", "gsecret", Fernet.generate_key().decode(), tmp_path,
+                    garmin_interval=0)  # fmt: skip
     app = create_app(config, httpx.AsyncClient(transport=httpx.MockTransport(world.handle)), background=False)
     with TestClient(app, base_url="https://hub.test", follow_redirects=False) as client:
         yield Hub(client, app, world, config)

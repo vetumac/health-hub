@@ -29,7 +29,7 @@ def create_app(config: Config, http: httpx.AsyncClient | None = None, *, backgro
     db = Database(config.data_dir / "health.db", config.encryption_key)
     http = http or httpx.AsyncClient(timeout=60)
     google = Google(http, config.google_client_id, config.google_client_secret, f"{config.public_url}/google/callback")
-    garmin = Garmin(http, db, config.garmin_base_url, config.garmin_max_budget)
+    garmin = Garmin(http, db, config.garmin_base_url, config.garmin_interval)
     sync = Sync(db, garmin, google, config.data_dir)
     auth = Auth(db, config)
 

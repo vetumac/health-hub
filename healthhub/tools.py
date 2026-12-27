@@ -603,6 +603,10 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         user = me()
         return {"note": note, "day": day_result(user, balance.today(user))}
 
+    def garmin_history(user_id: str) -> dict[str, Any]:
+        progress = sync.progress(user_id)
+        return progress | {"history_paused_until": iso(progress["history_paused_until"])} if progress else {}
+
     @mcp.tool(annotations=READ)
     async def connection_status() -> dict[str, Any]:
         """Состояние Garmin, загрузки истории, копий на Google Диск и список подключённых приложений."""
@@ -613,8 +617,7 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
                if user["parent_id"] else {}),
             "children": [c["email"] for c in family.children(db, user["id"])],
             "garmin": {"connected": True, "updated_at": iso(user["last_sync_at"]), "error": user["garmin_error"],
-                       "requests_left_today": sync.garmin.remaining(user["id"]),
-                       "history": sync.history_status(user["id"])}
+                       **garmin_history(user["id"])}
             if user["garmin_key"] else {"connected": False, "note": "Не обязателен: дневник питания работает и так"},
             "backup": {"drive_connected": bool(user["google_refresh"]), "last_at": iso(user["last_backup_at"]),
                        "error": user["backup_error"]},

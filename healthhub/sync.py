@@ -1,6 +1,7 @@
 """Расписание: свежие данные Garmin, загрузка истории, повторная сверка и ночные копии.
 
 Как копия догоняет Garmin:
+- история загружается подряд отдельной задачей на человека, в темпе из garmin.py;
 - сводка за три дня читается каждый час, остальные разделы за неделю — утром и вечером;
 - раз в месяц история перечитывается целиком, так находятся поздние правки и удаления;
 - если сводка дня изменилась, подробные ряды этого дня запрашиваются заново.
@@ -9,6 +10,7 @@
 import asyncio
 import json
 import logging
+import math
 import shutil
 import time
 from collections import defaultdict
@@ -23,7 +25,7 @@ from . import backup
 from .balance import today
 from .catalog import ACTIVITY_ITEMS, DETAILED, ITEMS, PROBED, RANGES, SNAPSHOTS
 from .db import Database
-from .garmin import Garmin, GarminError, Unavailable
+from .garmin import RESERVE, Garmin, GarminError, Unavailable
 from .google import Google, GoogleError
 
 log = logging.getLogger(__name__)
@@ -32,8 +34,6 @@ HOURLY = 3600
 AWAKE = range(7, 24)
 DETAIL_HOURS = (10, 22)  # утром готов сон, вечером тренировки
 BACKUP_HOUR = 4
-RESERVE = 40  # столько запросов в день держим для свежих данных
-HISTORY_PER_TICK = 4
 FLOOR = date(2005, 1, 1)
 PAGE = 40
 AUDIT_EVERY = 30 * 86_400  # как часто перечитывать историю целиком
@@ -68,6 +68,7 @@ class Sync:
     def __init__(self, db: Database, garmin: Garmin, google: Google, data_dir: Path):
         self.db, self.garmin, self.google, self.data_dir = db, garmin, google, data_dir
         self.locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self.loading: dict[str, asyncio.Task[None]] = {}
 
     # --- запись в базу ---
 
@@ -299,8 +300,9 @@ class Sync:
                     raise
                 # Отказ 4xx сам не пройдёт, поэтому такой раздел проверяем раз в неделю.
                 refused = isinstance(e, Unavailable) and e.status is not None and e.status < 500
+                pause = 168 if refused else 1 if isinstance(e, Unavailable) and e.temporary else 6
                 self.db.run("UPDATE history SET error = ?, retry_at = ? WHERE user_id = ? AND stream = ?",
-                            str(e), now + (168 if refused else 6) * HOURLY, user_id, stream)  # fmt: skip
+                            str(e), now + pause * HOURLY, user_id, stream)  # fmt: skip
             return True
 
     async def _window_step(self, user_id: str, stream: str, row: dict[str, Any]) -> None:
@@ -424,7 +426,7 @@ class Sync:
         try:
             filled = await self._fetch_item(user_id, stream, key, day, now)
         except Unavailable as e:
-            if self._stopped(user_id, e):
+            if e.temporary or self._stopped(user_id, e):
                 raise
             # Отложить сбойный день на неделю и идти дальше. Уже сохранённые данные остаются.
             failure = e
@@ -474,11 +476,7 @@ class Sync:
             try:
                 await self._garmin_tick(user, local, now)
             except GarminError as e:
-                log.warning("Garmin, пользователь %s: %s", user_id, e)
-                self.db.update_user(user_id, garmin_error=str(e))
-                current = self.db.user(user_id)
-                if current and current["garmin_retry_at"] <= now:
-                    self.db.update_user(user_id, garmin_retry_at=now + 900)
+                self._failed(user_id, e)
         due = local.hour >= BACKUP_HOUR and user["last_backup_day"] != local.date().isoformat()
         if user["google_refresh"] and due and user["backup_retry_at"] <= now:
             try:
@@ -486,6 +484,13 @@ class Sync:
                     await backup.run(self.db, self.google, self.data_dir, user_id)
             except GoogleError as e:
                 log.warning("Копия, пользователь %s: %s", user_id, e)
+
+    def _failed(self, user_id: str, error: GarminError) -> None:
+        log.warning("Garmin, пользователь %s: %s", user_id, error)
+        user, now = self.db.user(user_id), time.time()
+        if user:
+            retry_at = user["garmin_retry_at"] if user["garmin_retry_at"] > now else now + 900
+            self.db.update_user(user_id, garmin_error=str(error), garmin_retry_at=retry_at)
 
     async def _garmin_tick(self, user: dict[str, Any], local: datetime, now: float) -> None:
         user_id = user["id"]
@@ -497,14 +502,54 @@ class Sync:
             # Отмечаем заранее: сбой одного раздела не должен повторять все запросы каждую минуту.
             self.db.update_user(user_id, last_detail_slot=slot)
             await self.details(user_id, evening=passed[-1] == DETAIL_HOURS[-1])
-        if user["history_retry_at"] > now:
-            return
+
+    async def load_history(self, user_id: str) -> None:
+        """Качать прошлое подряд, пока оно не кончится или Garmin не попросит остановиться.
+
+        Замок человека свободен между шагами, поэтому свежие данные и чат не ждут конца загрузки.
+        """
         self.start_history(user_id)  # после обновления сервера могли появиться новые разделы
-        for _ in range(HISTORY_PER_TICK):
-            if self.garmin.remaining(user_id) <= self.reserve(local):
-                return
-            if not await self.history_step(user_id):
-                return
+        try:
+            while self._can_load(user_id) and await self.history_step(user_id):
+                await asyncio.sleep(0)
+        except GarminError as e:
+            self._failed(user_id, e)
+        except Exception:
+            log.exception("Сбой загрузки истории, пользователь %s", user_id)
+
+    def _can_load(self, user_id: str) -> bool:
+        user = self.db.user(user_id)
+        if user is None or not user["garmin_key"]:
+            return False
+        if max(user["garmin_retry_at"], user["history_retry_at"]) > time.time():
+            return False
+        return self.garmin.remaining(user_id) > self.reserve(datetime.now(ZoneInfo(user["timezone"])))
+
+    def keep_loading(self, user_id: str) -> None:
+        """Запустить загрузку истории, если она не идёт."""
+        task = self.loading.get(user_id)
+        if (task is None or task.done()) and self._can_load(user_id):
+            self.loading[user_id] = asyncio.create_task(self.load_history(user_id))
+
+    def stop_loading(self, user_id: str) -> None:
+        if task := self.loading.pop(user_id, None):
+            task.cancel()
+
+    def progress(self, user_id: str) -> dict[str, Any]:
+        """Прошлые данные для чата. Минуты известны, когда скачаны списки дней и тренировок."""
+        user, history = self.db.user(user_id), self.history_status(user_id)
+        if user is None or not history:
+            return {}
+        paused = max(user["garmin_retry_at"], user["history_retry_at"])
+        requests = sum(info.get("pending", 0) for info in history.values())
+        listed = all(history[s]["done"] for s in ("summary", "sleep", "hrv", "activities") if s in history)
+        return {
+            "history_minutes_left": math.ceil(requests * max(self.garmin.interval(user_id), 1) / 60)
+            if listed
+            else None,
+            "history_paused_until": paused if paused > time.time() else None,
+            "history": history,
+        }
 
     @staticmethod
     def reserve(local: datetime) -> int:
@@ -513,13 +558,21 @@ class Sync:
         return max(3, round(RESERVE * hours_left / 24))
 
     async def forever(self, allowed: Callable[[str], bool]) -> None:
-        while True:
-            for row in self.db.all("SELECT id, email FROM users"):
-                if not allowed(row["email"]):
-                    continue  # доступ закрыт: данные лежат, но новых запросов от его имени нет
-                try:
-                    await self.tick(row["id"])
-                except Exception:
-                    log.exception("Сбой расписания, пользователь %s", row["id"])
-            self.db.run("DELETE FROM oauth_grants WHERE expires_at < ?", time.time())
-            await asyncio.sleep(60)
+        try:
+            while True:
+                for row in self.db.all("SELECT id, email FROM users"):
+                    if not allowed(row["email"]):
+                        self.stop_loading(row["id"])
+                        continue  # доступ закрыт: данные лежат, но новых запросов от его имени нет
+                    try:
+                        await self.tick(row["id"])
+                        self.keep_loading(row["id"])
+                    except Exception:
+                        log.exception("Сбой расписания, пользователь %s", row["id"])
+                self.db.run("DELETE FROM oauth_grants WHERE expires_at < ?", time.time())
+                await asyncio.sleep(60)
+        finally:
+            tasks = list(self.loading.values())
+            for user_id in list(self.loading):
+                self.stop_loading(user_id)
+            await asyncio.gather(*tasks, return_exceptions=True)
