@@ -27,7 +27,7 @@ from mcp.server.auth.provider import (
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
 from .config import Config
-from .db import Database
+from .db import NO_CEILING, Database
 
 SCOPE = "health"
 LOGIN_TTL, CODE_TTL, ACCESS_TTL, REFRESH_TTL, LINK_TTL = 1200, 300, 3600, 90 * 86_400, 900
@@ -166,7 +166,7 @@ class Auth:
             "INSERT INTO users (id, google_sub, email, timezone, garmin_budget, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (google_sub) DO UPDATE SET email = excluded.email",
             uuid.uuid4().hex, sub, email.lower(), self.config.default_timezone,
-            self.config.garmin_daily_budget, time.time(),
+            NO_CEILING, time.time(),
         )  # fmt: skip
         user = self.db.one("SELECT * FROM users WHERE google_sub = ?", sub)
         assert user is not None

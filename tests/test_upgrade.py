@@ -5,7 +5,7 @@ import sqlite3
 from cryptography.fernet import Fernet
 
 from healthhub import backup, balance
-from healthhub.db import SCHEMA, Database
+from healthhub.db import NO_CEILING, SCHEMA, Database
 
 PARENT = ",\n  parent_id TEXT REFERENCES users(id) ON DELETE SET NULL"
 
@@ -52,5 +52,28 @@ def test_previous_version_moves_to_full_sync(tmp_path):
         db = Database(path, Fernet.generate_key().decode())
         assert db.detail("u", "heart_rate", "2026-01-01", "2026-01-01")["2026-01-01"]["heartRateValues"] == [1]
         assert not db.daily("u", "heart_rate", "2026-01-01", "2026-01-01")
-        assert db.user("u")["garmin_budget"] == 120
+        assert db.user("u")["garmin_budget"] == NO_CEILING
         assert db.one("SELECT pass, finished_at FROM history") == {"pass": 0, "finished_at": None}
+
+
+def test_old_ceiling_and_pauses_are_lifted_once(tmp_path):
+    path, key = tmp_path / "health.db", Fernet.generate_key().decode()
+    old = sqlite3.connect(path)
+    old.executescript(SCHEMA)
+    for name, error in (("limited", "Garmin ограничил число запросов"), ("rejected", "Garmin не принял ключ")):
+        old.execute(
+            "INSERT INTO users (id, google_sub, email, timezone, garmin_budget, garmin_error, garmin_retry_at, "
+            "history_retry_at, created_at) VALUES (?1, ?1, ?1, 'UTC', 180, ?2, 9e9, 9e9, 0)", (name, error),
+        )  # fmt: skip
+    old.commit()
+    old.close()
+    db = Database(path, key)
+    limited, rejected = db.user("limited"), db.user("rejected")
+    assert limited["garmin_budget"] == NO_CEILING and limited["garmin_error"] is None
+    assert limited["garmin_retry_at"] == limited["history_retry_at"] == 0
+    assert rejected["garmin_retry_at"] == 9e9 and rejected["garmin_error"]
+
+    db.update_user("limited", garmin_budget=300, history_retry_at=9e9)  # это уже решил сам Garmin
+    db.close()
+    limited = Database(path, key).user("limited")
+    assert limited["garmin_budget"] == 300 and limited["history_retry_at"] == 9e9

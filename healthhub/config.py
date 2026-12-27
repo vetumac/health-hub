@@ -16,8 +16,7 @@ class Config:
     data_dir: Path = Path("data")
     default_timezone: str = "UTC"
     garmin_base_url: str = "https://personal.connectapi.garmin.com"
-    garmin_daily_budget: int = 120
-    garmin_max_budget: int = 500
+    garmin_interval: float = 1.0  # секунд между запросами одного человека
 
     @property
     def mcp_url(self) -> str:
@@ -47,6 +46,4 @@ class Config:
             encryption_key=required("ENCRYPTION_KEY"),
             data_dir=Path(os.environ.get("DATA_DIR", "data")),
             default_timezone=os.environ.get("DEFAULT_TIMEZONE", "UTC"),
-            garmin_daily_budget=int(os.environ.get("GARMIN_REQUESTS_START", "120")),
-            garmin_max_budget=int(os.environ.get("GARMIN_REQUESTS_MAX", "500")),
         )

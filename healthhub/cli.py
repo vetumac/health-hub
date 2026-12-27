@@ -19,7 +19,7 @@ async def check_garmin(key: str) -> None:
     """Проверить доступ с этого сервера: токен и сводка за неделю. Ничего не сохраняет."""
     config_url = Config.garmin_base_url
     async with httpx.AsyncClient(timeout=60) as http:
-        garmin = Garmin(http, None, config_url, 0)  # type: ignore[arg-type]
+        garmin = Garmin(http, None, config_url, 1)  # type: ignore[arg-type]
         try:
             token, _ = await garmin.exchange_key(key)
         except GarminError as e:
