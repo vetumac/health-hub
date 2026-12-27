@@ -76,6 +76,35 @@ CREATE TABLE IF NOT EXISTS meals (
   confidence TEXT NOT NULL,
   note TEXT,
   updated_at REAL NOT NULL,
+  dish_id TEXT,
+  dish_grams REAL,
+  dish_share REAL,
+  meal_type TEXT,
+  description TEXT,
+  created_at REAL,
+  UNIQUE (user_id, request_id)
+);
+CREATE TABLE IF NOT EXISTS dishes (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  request_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  name TEXT NOT NULL,
+  cooked_on TEXT,
+  weight_g REAL,
+  kcal REAL NOT NULL,
+  protein_g REAL NOT NULL,
+  fat_g REAL NOT NULL,
+  carbs_g REAL NOT NULL,
+  alcohol_g REAL NOT NULL DEFAULT 0,
+  nutrients TEXT NOT NULL DEFAULT '{}',
+  items TEXT NOT NULL DEFAULT '[]',
+  source TEXT NOT NULL,
+  confidence TEXT NOT NULL,
+  note TEXT,
+  description TEXT,
+  finished INTEGER NOT NULL DEFAULT 0,
+  updated_at REAL NOT NULL,
   UNIQUE (user_id, request_id)
 );
 CREATE INDEX IF NOT EXISTS meals_day ON meals (user_id, day);
@@ -159,6 +188,12 @@ class Database:
             ("activities", "changed_at", "REAL"),
             ("history", "finished_at", "REAL"),
             ("history", "pass", "INTEGER NOT NULL DEFAULT 0"),
+            ("meals", "dish_id", "TEXT"),
+            ("meals", "dish_grams", "REAL"),
+            ("meals", "dish_share", "REAL"),
+            ("meals", "meal_type", "TEXT"),
+            ("meals", "description", "TEXT"),
+            ("meals", "created_at", "REAL"),
         )]  # fmt: skip
         if added[1]:
             # Разделов стало больше: прежнего стартового лимита в 40 запросов хватало только на свежие данные.

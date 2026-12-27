@@ -4,7 +4,7 @@
 """
 
 LINKS = '<p><a href="/">Health Hub</a> · <a href="/privacy">Конфиденциальность</a> · <a href="/terms">Условия</a></p>'
-UPDATED = "26.12.2026"
+UPDATED = "27.12.2026"
 
 HOME = """
 <p>Health Hub ведёт дневник питания и считает, сколько калорий, белков, жиров и углеводов ещё можно съесть сегодня.
@@ -13,6 +13,7 @@ HOME = """
 <ul>
 <li>Записывает еду. Вы описываете её в чате, например в Claude, ChatGPT или Gemini, или присылаете фото, а
 сервер сохраняет готовые числа.</li>
+<li>Помнит ваши постоянные блюда и то, что вы приготовили: порцию можно записать по названию и весу.</li>
 <li>Считает дефицит или профицит калорий по цели, которую вы задали.</li>
 <li>По желанию читает ваши данные Garmin: калории, пульс, сон, вес, воду и тренировки.</li>
 <li>Каждую ночь сохраняет копию ваших данных на ваш собственный Google Диск.</li>
@@ -52,7 +53,7 @@ Health Hub, кладёт туда копии ваших данных и удал
 <h2>Что хранится на сервере</h2>
 <ul>
 <li>адрес почты, номер аккаунта Google, часовой пояс и ключ доступа к Google;</li>
-<li>дневник питания, вес и ваши цели;</li>
+<li>дневник питания, сохранённые блюда, вес и ваши цели;</li>
 <li>если вы подключили Garmin: ключ Garmin и всё, что Garmin отдаёт по нему: показатели здоровья,
 профиль, тренировки с маршрутом, а если вы ведёте их в Garmin, то и дневник питания и календарь цикла;</li>
 <li>адреса приглашённых людей.</li>
@@ -95,8 +96,8 @@ Health Hub, кладёт туда копии ваших данных и удал
 Access to the Drive files created by Health Hub itself (drive.file), to save backups of your data to your own
 Google Drive
 and delete old ones. Health Hub cannot see your other files or your Google password.</p>
-<p><b>What we store.</b> Your email address, Google account ID, time zone, food diary, weight and targets. If
-you connect
+<p><b>What we store.</b> Your email address, Google account ID, time zone, food diary, saved dishes, weight and targets.
+If you connect
 Garmin, also everything its API provides: health metrics, profile, workouts with
 routes, and, if you keep them in Garmin, food logs and menstrual cycle data. Google and Garmin credentials are stored
 encrypted. Health records and Drive backups have no additional encryption. Connections use HTTPS.</p>

@@ -16,7 +16,11 @@ FORMAT = 1
 TABLES = {
     "targets": ("from_day", "kcal_delta", "protein_g", "fat_g", "carbs_g", "active_factor", "daily_burn_kcal"),
     "meals": ("id", "request_id", "eaten_at", "day", "name", "kcal", "protein_g", "fat_g", "carbs_g",
-              "alcohol_g", "nutrients", "items", "source", "confidence", "note", "updated_at"),
+              "alcohol_g", "nutrients", "items", "source", "confidence", "note", "updated_at",
+              "dish_id", "dish_grams", "dish_share", "meal_type", "description", "created_at"),
+    "dishes": ("id", "request_id", "kind", "name", "cooked_on", "weight_g", "kcal", "protein_g", "fat_g", "carbs_g",
+               "alcohol_g", "nutrients", "items", "source", "confidence", "note", "description", "finished",
+               "updated_at"),
     "garmin_daily": ("kind", "day", "payload", "fetched_at"),
     "activities": ("id", "day", "payload"),
 }  # fmt: skip
@@ -96,12 +100,13 @@ def restore(db: Database, user_id: str, content: bytes) -> dict[str, int]:
     counts = {}
     with db.transaction():
         for table, columns in TABLES.items():
-            for row in body[table]:
+            rows = body.get(table, [])  # в копиях прежних версий нет новых таблиц
+            for row in rows:
                 if table == "garmin_daily" and row["kind"] == "heart_rate":  # так ряд пульса лежал в старых копиях
                     db.put_detail(user_id, row["kind"], row["day"], row["day"], json.loads(row["payload"]))
                     continue
-                if table == "meals":
-                    owner = db.one("SELECT user_id FROM meals WHERE id = ?", row["id"])
+                if table in ("meals", "dishes"):
+                    owner = db.one(f"SELECT user_id FROM {table} WHERE id = ?", row["id"])
                     if owner and owner["user_id"] != user_id:
                         raise ValueError("Копия принадлежит другому человеку")
                 db.run(
@@ -109,7 +114,7 @@ def restore(db: Database, user_id: str, content: bytes) -> dict[str, int]:
                     f"VALUES ({', '.join('?' * (len(columns) + 1))})",
                     user_id, *(row.get(c) for c in columns),
                 )  # fmt: skip
-            counts[table] = len(body[table])
+            counts[table] = len(rows)
     return counts
 
 
