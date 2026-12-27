@@ -7,11 +7,13 @@ from cryptography.fernet import Fernet
 from healthhub import backup, balance
 from healthhub.db import SCHEMA, Database
 
+PARENT = ",\n  parent_id TEXT REFERENCES users(id) ON DELETE SET NULL"
+
 
 def test_database_and_copy_of_first_version_still_work(tmp_path):
     path = tmp_path / "health.db"
     old = sqlite3.connect(path)
-    old.executescript(SCHEMA.replace("  daily_burn_kcal REAL,\n", ""))
+    old.executescript(SCHEMA.replace("  daily_burn_kcal REAL,\n  norm_kcal REAL,\n", "").replace(PARENT, ""))
     old.execute(
         "INSERT INTO users (id, google_sub, email, timezone, garmin_budget, created_at) "
         "VALUES ('u', 's', 'a@b.c', 'UTC', 40, 0)"
@@ -23,6 +25,7 @@ def test_database_and_copy_of_first_version_still_work(tmp_path):
     for _ in range(2):  # повторный запуск ничего не ломает
         db = Database(path, Fernet.generate_key().decode())
         target = balance.target_for(db, "u", "2026-02-01")
+        assert db.user("u")["parent_id"] is None
         assert target["kcal_delta"] == -400 and target["daily_burn_kcal"] is None
 
     body = json.loads(gzip.decompress(backup.dump(db, "u")))

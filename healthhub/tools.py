@@ -12,7 +12,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from . import backup, balance, dishes, nutrition
+from . import backup, balance, dishes, family, nutrition
 from .auth import LINK_TTL, Auth
 from .catalog import DETAILED, SNAPSHOTS
 from .config import Config
@@ -54,6 +54,12 @@ garmin_updated_at давний, скажи об этом.
 В норму уже входит обычная активность, тренировки к ней не прибавляй. Вес из чата записывай через log_weight. \
 Подключать Garmin сам не предлагай, если человек сказал, что часов нет.
 
+Детский профиль. Это аккаунт ребёнка, привязанный к родителю: в ответах есть child_profile. Норму калорий задаёт \
+только родитель через set_child_norm. Сам её не считай и не подбирай: формула сервера только для взрослых, а сколько \
+нужно ребёнку, лучше спросить у педиатра. Ребёнку показывай съеденное и остаток спокойно, без оценок; дефицит, \
+похудение и пропуск еды не предлагай. Если родитель говорит о еде ребёнка, передай в child почту ребёнка, \
+иначе запись попадёт в дневник родителя. Неясно, чья еда, — спроси.
+
 Подключение. Ключ Garmin нельзя принимать в чате: вызови connect_garmin и дай человеку ссылку.
 """
 
@@ -62,6 +68,10 @@ WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent
 REMOVE = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=True, open_world_hint=False)
 
 Day = Annotated[date, Field(description="Дата ГГГГ-ММ-ДД")]
+Child = Annotated[
+    str | None,
+    Field(description="Только для родителя: почта привязанного ребёнка, если речь о его еде. Пусто — сам человек"),
+]
 Source = Literal["photo", "description", "weighed", "label"]
 Confidence = Literal["low", "medium", "high"]
 MealType = Literal["breakfast", "lunch", "dinner", "snack"]
@@ -85,6 +95,7 @@ ACTIVITY_FIELDS = (
     "bmrCalories", "averageHR", "maxHR", "averageSpeed", "elevationGain", "avgPower", "steps",
     "aerobicTrainingEffect", "anaerobicTrainingEffect", "vO2MaxValue",
 )  # fmt: skip
+PARENT_CAN = "видит дневник, съеденное и остаток, может записать и исправить еду, задаёт норму"
 
 
 def iso(moment: float | None) -> str | None:
@@ -99,8 +110,26 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
             raise ToolError("Нужно войти заново")
         return user
 
+    def person(child: str | None) -> dict[str, Any]:
+        """Сам человек или его привязанный ребёнок."""
+        user = me()
+        if not child:
+            return user
+        try:
+            return family.child_of(db, user["id"], child)
+        except family.FamilyError as e:
+            raise ToolError(str(e)) from e
+
+    def owner() -> dict[str, Any]:
+        user = me()
+        if user["email"] != config.owner_email:
+            raise ToolError("Это может только владелец сервера")
+        return user
+
     def day_result(user: dict[str, Any], day: date) -> dict[str, Any]:
-        return {**balance.day_balance(db, user, day), "garmin_updated_at": iso(user["last_sync_at"])}
+        result = balance.day_balance(db, user, day)
+        # В детском профиле расход по часам не участвует, поэтому и время их обновления ни к чему.
+        return result if user["parent_id"] else {**result, "garmin_updated_at": iso(user["last_sync_at"])}
 
     def check_range(start: date, end: date, limit: int) -> None:
         if not 0 <= (end - start).days < limit:
@@ -137,6 +166,7 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
             str | None,
             Field(description="Слова человека о еде почти дословно и что видно на фото: оно само не хранится"),
         ] = None,
+        child: Child = None,
     ) -> dict[str, Any]:
         """Записать приём пищи с уже посчитанными калориями и БЖУ и получить остаток на день.
 
@@ -145,7 +175,7 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         Сервер отклонит запись, если калории не сходятся с белками × 4 + углеводами × 4 + жирами × 9 +
         алкоголем × 7. Чего не знаешь о витаминах и минералах — не указывай.
         """
-        user = me()
+        user = person(child)
         meal = dict(name=name, eaten_at=eaten_at, kcal=kcal, protein_g=protein_g, fat_g=fat_g, carbs_g=carbs_g,
                     alcohol_g=alcohol_g, source=source, confidence=confidence, items=items,
                     nutrients=nutrients, note=note, meal_type=meal_type, description=description)  # fmt: skip
@@ -175,12 +205,13 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         description: str | None = None,
         grams: Annotated[float | None, Field(description="Только для записи из log_dish: сколько съедено")] = None,
         share: Annotated[float | None, Field(description="Только для записи из log_dish: доля блюда")] = None,
+        child: Child = None,
     ) -> dict[str, Any]:
         """Исправить запись о еде. Передай только то, что меняется; items и nutrients заменяются целиком.
 
         Для записи из сохранённого блюда меняй количество через grams или share, остальное сервер пересчитает.
         """
-        user = me()
+        user = person(child)
         given = dict(name=name, eaten_at=eaten_at, kcal=kcal, protein_g=protein_g, fat_g=fat_g, carbs_g=carbs_g,
                      alcohol_g=alcohol_g, source=source, confidence=confidence, items=items,
                      nutrients=nutrients, note=note, meal_type=meal_type, description=description)  # fmt: skip
@@ -196,9 +227,9 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
                 "day": day_result(user, date.fromisoformat(saved["day"]))}  # fmt: skip
 
     @mcp.tool(annotations=REMOVE)
-    def delete_meal(meal_id: str) -> dict[str, Any]:
+    def delete_meal(meal_id: str, child: Child = None) -> dict[str, Any]:
         """Удалить запись о еде."""
-        user = me()
+        user = person(child)
         try:
             gone = nutrition.delete(db, user["id"], meal_id)
         except nutrition.InvalidMeal as e:
@@ -209,13 +240,16 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
     def find_meals(
         query: Annotated[str, Field(description="Слова из названия или состава. Пусто — последние записи")] = "",
         limit: Annotated[int, Field(ge=1, le=50)] = 10,
+        child: Child = None,
     ) -> dict[str, Any]:
         """Найти прошлые записи о еде, например чтобы записать привычное блюдо ещё раз."""
-        return {"meals": nutrition.find(db, me()["id"], query, limit)}
+        return {"meals": nutrition.find(db, person(child)["id"], query, limit)}
 
     @mcp.tool(annotations=READ)
     def get_food_diary(
-        start: Day, end: Annotated[date | None, Field(description="Последний день. Пусто — только start")] = None
+        start: Day,
+        end: Annotated[date | None, Field(description="Последний день. Пусто — только start")] = None,
+        child: Child = None,
     ) -> dict[str, Any]:
         """Подробный дневник питания за период до 31 дня: что человек ел, во сколько, порции, состав, описание.
 
@@ -224,7 +258,7 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         а не «не ел».
         """
         check_range(start, end or start, 31)
-        user = me()
+        user = person(child)
         return {"today": str(balance.today(user)),
                 "days": nutrition.diary(db, user["id"], str(start), str(end or start))}  # fmt: skip
 
@@ -375,13 +409,17 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
     @mcp.tool(annotations=READ)
     def get_day_balance(
         day: Annotated[date | None, Field(description="Дата ГГГГ-ММ-ДД. Пусто — сегодня")] = None,
+        child: Child = None,
     ) -> dict[str, Any]:
-        """Сколько ещё можно съесть сегодня (калории и БЖУ) или итог прошедшего дня: дефицит или избыток."""
-        user = me()
+        """Сколько ещё можно съесть сегодня (калории и БЖУ) или итог прошедшего дня: дефицит или избыток.
+
+        Для ребёнка — съеденное и остаток от нормы, которую задал родитель.
+        """
+        user = person(child)
         return day_result(user, day or balance.today(user))
 
     @mcp.tool(annotations=READ)
-    def get_period_summary(start: Day, end: Day) -> dict[str, Any]:
+    def get_period_summary(start: Day, end: Day, child: Child = None) -> dict[str, Any]:
         """Баланс, питание и вес за период до 180 дней. Сегодняшний незаконченный день не учитывается.
 
         real_spend_estimate показывает настоящий расход по весу и дневнику и предлагает поправку к активным
@@ -389,7 +427,7 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         только с его согласия.
         """
         check_range(start, end, 180)
-        user = me()
+        user = person(child)
         if start >= balance.today(user):
             raise ToolError("В периоде нет ни одного законченного дня")
         return balance.period(db, user, start, end)
@@ -483,6 +521,9 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         Передай только то, что меняется. Прошлые дни считаются по прежним целям.
         """
         user = me()
+        goals = (kcal_delta, protein_g, fat_g, carbs_g, active_factor, daily_burn_kcal)
+        if user["parent_id"] and (carbs_from_remaining or any(g is not None for g in goals)):
+            raise ToolError("Это детский профиль: норму задаёт и меняет только родитель из своего аккаунта")
         if timezone is not None:
             if timezone not in available_timezones():
                 raise ToolError("Неизвестный часовой пояс")
@@ -503,6 +544,8 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
                 f"VALUES ({', '.join('?' * (len(new) + 2))})",
                 user["id"], day, *new.values(),
             )  # fmt: skip
+        if user["parent_id"]:
+            return {"timezone": user["timezone"], "day": day_result(user, date.fromisoformat(day))}
         return {"target": balance.target_for(db, user["id"], day), "timezone": user["timezone"],
                 "day": day_result(user, date.fromisoformat(day))}  # fmt: skip
 
@@ -524,6 +567,8 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
 
         Ничего не сохраняет: покажи число человеку и после согласия передай daily_burn_kcal в set_targets.
         """
+        if me()["parent_id"]:
+            raise ToolError("Это детский профиль: формула рассчитана на взрослых, норму задаёт родитель")
         return {**balance.estimate_burn(sex, age, height_cm, weight_kg, activity),
                 "note": "Оценка по формуле Миффлина — Сан-Жеора. Через три недели записей еды и веса "
                         "get_period_summary предложит более точное число."}  # fmt: skip
@@ -564,6 +609,9 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         user = me()
         return {
             "email": user["email"], "timezone": user["timezone"],
+            **({"child_profile": {"parent": family.parent_email(db, user), "parent_can": PARENT_CAN}}
+               if user["parent_id"] else {}),
+            "children": [c["email"] for c in family.children(db, user["id"])],
             "garmin": {"connected": True, "updated_at": iso(user["last_sync_at"]), "error": user["garmin_error"],
                        "requests_left_today": sync.garmin.remaining(user["id"]),
                        "history": sync.history_status(user["id"])}
@@ -607,8 +655,7 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
 
         remove закрывает человеку доступ, но не удаляет его данные.
         """
-        if me()["email"] != config.owner_email:
-            raise ToolError("Это может только владелец сервера")
+        owner()
         if action != "list":
             address = (email or "").strip().lower()
             if address.count("@") != 1 or len(address) > 254:
@@ -621,14 +668,69 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         return {"owner": config.owner_email, "invited": [r["email"] for r in rows]}
 
     @mcp.tool(annotations=REMOVE)
+    def manage_child(
+        action: Literal["list", "link", "unlink"],
+        child_email: Annotated[str | None, Field(description="Адрес, который родитель сам назвал")] = None,
+    ) -> dict[str, Any]:
+        """Детские профили владельца сервера: показать, привязать существующий аккаунт ребёнка, отвязать.
+
+        link делает аккаунт детским: записи сохраняются, прежние цели перестают действовать, норму дальше задаёт
+        только родитель, и он видит дневник, съеденное и остаток. Привязывай только аккаунт своего ребёнка: повтори
+        человеку адрес и получи подтверждение. unlink возвращает обычный аккаунт и закрывает родителю доступ к нему.
+        """
+        user = owner()
+        result: dict[str, Any] = {}
+        if action != "list":
+            if not child_email:
+                raise ToolError("Нужна почта ребёнка")
+            try:
+                if action == "link":
+                    result["already_linked"] = not family.link(db, user, child_email)
+                else:
+                    db.update_user(family.child_of(db, user["id"], child_email)["id"], parent_id=None)
+            except family.FamilyError as e:
+                raise ToolError(str(e)) from e
+        kids = family.children(db, user["id"])
+        return {**result, "children": [
+            {"email": c["email"], "norm": balance.child_day(db, c, balance.today(c))["norm"]} for c in kids
+        ]}  # fmt: skip
+
+    @mcp.tool(annotations=WRITE)
+    def set_child_norm(
+        child_email: Annotated[str, Field(description="Почта привязанного ребёнка")],
+        norm_kcal: Annotated[
+            float, Field(ge=1000, le=6000, description="Сколько калорий в день. Число называет родитель")
+        ],
+        protein_g: Annotated[float | None, Field(ge=0, le=500)] = None,
+        fat_g: Annotated[float | None, Field(ge=0, le=400)] = None,
+        carbs_g: Annotated[float | None, Field(ge=0, le=1000)] = None,
+    ) -> dict[str, Any]:
+        """Задать ребёнку дневную норму. Может только его родитель. Действует с сегодняшнего дня.
+
+        Норма заменяется целиком: не указал БЖУ — цели по ним нет. Число не придумывай и не считай по взрослой формуле:
+        если родитель его не знает, посоветуй спросить педиатра.
+        """
+        child = person(child_email)
+        if not child["parent_id"]:
+            raise ToolError("Нужна почта привязанного ребёнка")
+        family.set_norm(db, child, norm_kcal, protein_g, fat_g, carbs_g)
+        return {"day": day_result(child, balance.today(child))}
+
+    @mcp.tool(annotations=REMOVE)
     async def delete_my_data(
         confirm_email: Annotated[str, Field(description="Адрес, который человек сам написал для подтверждения")],
+        child: Child = None,
     ) -> dict[str, Any]:
         """Безвозвратно удалить с сервера все данные человека и отключить Garmin. Копии на его Диске останутся.
 
+        С child родитель удаляет данные ребёнка. Из детского профиля удалить всё нельзя, это делает родитель.
         Вызывай только после прямой просьбы и подтверждения.
         """
-        user = me()
+        user = person(child)
+        if user["parent_id"] and not child:
+            raise ToolError("Это детский профиль: удалить все данные может родитель из своего аккаунта")
+        if family.children(db, user["id"]):
+            raise ToolError("Сначала удали данные привязанных детей или отвяжи их через manage_child")
         if confirm_email.strip().lower() != user["email"]:
             raise ToolError("Адрес не совпадает с аккаунтом")
         async with sync.locks[user["id"]]:

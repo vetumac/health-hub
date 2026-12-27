@@ -49,7 +49,47 @@ def full_day_resting(db: Database, user_id: str, day: date, reported: float | No
     return reported, "reported_so_far"
 
 
+def child_day(db: Database, user: dict[str, Any], day: date) -> dict[str, Any]:
+    """День ребёнка: съеденное и остаток от нормы родителя. Расхода, дефицита и цели по весу здесь нет."""
+    iso = day.isoformat()
+    row = db.one("SELECT * FROM targets WHERE user_id = ? AND from_day <= ? ORDER BY from_day DESC LIMIT 1",
+                 user["id"], iso)  # fmt: skip
+    # Строки без norm_kcal остались от времени, когда аккаунт был обычным.
+    kcal = row["norm_kcal"] if row else None
+    norm = {
+        "kcal": kcal,
+        **{k: row[k] if row and kcal is not None else None for k in ("protein_g", "fat_g", "carbs_g")},
+    }
+    meals = nutrition.between(db, user["id"], iso, iso)
+    eaten = nutrition.totals(meals)
+    in_progress = day >= today(user)
+    out: dict[str, Any] = {
+        "child_profile": user["email"],
+        "day": iso,
+        "status": "in_progress" if in_progress else "finished",
+        "eaten": eaten,
+        "norm": norm,
+        "meals": _brief(meals),
+        "nutrients": nutrition.nutrient_totals(meals),
+    }
+    if kcal is None:
+        out["problem"] = "На этот день норма не задана. Её задаёт родитель из своего аккаунта через set_child_norm."
+    elif in_progress:
+        out["remaining"] = {"kcal": round(kcal - eaten["kcal"]), **_remaining_macros(norm, eaten, kcal)}
+    elif meals:
+        out["eaten_minus_norm_kcal"] = round(eaten["kcal"] - kcal)
+    if not in_progress and not meals:
+        out["problem"] = "За этот день еда не записана."
+    return out
+
+
+def _brief(meals: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{k: m[k] for k in ("id", "eaten_at", "name", *nutrition.MACROS, "confidence")} for m in meals]
+
+
 def day_balance(db: Database, user: dict[str, Any], day: date) -> dict[str, Any]:
+    if user["parent_id"]:
+        return child_day(db, user, day)
     iso, now = day.isoformat(), today(user)
     target = target_for(db, user["id"], iso)
     meals = nutrition.between(db, user["id"], iso, iso)
@@ -62,7 +102,7 @@ def day_balance(db: Database, user: dict[str, Any], day: date) -> dict[str, Any]
         "eaten": eaten,
         "burned": burned,
         "target": target,
-        "meals": [{k: m[k] for k in ("id", "eaten_at", "name", *nutrition.MACROS, "confidence")} for m in meals],
+        "meals": _brief(meals),
         "nutrients": nutrition.nutrient_totals(meals),
     }
     if burned["source"] is None:
@@ -149,6 +189,8 @@ def period(db: Database, user: dict[str, Any], start: date, end: date) -> dict[s
     end = min(end, today(user) - timedelta(days=1))  # незаконченный день исказил бы средние
     days = [start + timedelta(days=i) for i in range((end - start).days + 1)]
     balances = [day_balance(db, user, d) for d in days]
+    if user["parent_id"]:
+        return _child_period(user, start, end, balances)
     full = [b for b in balances if b["meals"] and "balance_kcal" in b]
     kilos = weights(db, user["id"], str(start), str(end))
     out: dict[str, Any] = {
@@ -170,6 +212,20 @@ def period(db: Database, user: dict[str, Any], start: date, end: date) -> dict[s
         points = [((date.fromisoformat(d) - start).days, kg) for d, kg in kilos.items()]
         out["weight_trend_kg_per_week"] = round(slope(points) * 7, 2)
     out["real_spend_estimate"] = _estimate_spend(days, balances, kilos, start)
+    return out
+
+
+def _child_period(user: dict[str, Any], start: date, end: date, days: list[dict[str, Any]]) -> dict[str, Any]:
+    fed = [d for d in days if d["meals"]]
+    out: dict[str, Any] = {
+        "child_profile": user["email"], "from": str(start), "to": str(end), "days": len(days), "days_counted": len(fed),
+        "daily": [
+            {"day": d["day"], "eaten_kcal": d["eaten"]["kcal"] if d["meals"] else None, "norm_kcal": d["norm"]["kcal"]}
+            for d in days
+        ],
+    }  # fmt: skip
+    if fed:
+        out["average"] = {f: round(mean(d["eaten"][f] for d in fed), 1) for f in nutrition.MACROS}
     return out
 
 
