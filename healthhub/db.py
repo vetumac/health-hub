@@ -36,7 +36,8 @@ CREATE TABLE IF NOT EXISTS users (
   last_backup_at REAL,
   backup_error TEXT,
   backup_retry_at REAL NOT NULL DEFAULT 0,
-  created_at REAL NOT NULL
+  created_at REAL NOT NULL,
+  parent_id TEXT REFERENCES users(id) ON DELETE SET NULL
 );
 CREATE TABLE IF NOT EXISTS invites (email TEXT PRIMARY KEY, created_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS oauth_clients (id TEXT PRIMARY KEY, payload TEXT NOT NULL, created_at REAL NOT NULL);
@@ -56,6 +57,7 @@ CREATE TABLE IF NOT EXISTS targets (
   carbs_g REAL,
   active_factor REAL NOT NULL,
   daily_burn_kcal REAL,
+  norm_kcal REAL,
   PRIMARY KEY (user_id, from_day)
 );
 CREATE TABLE IF NOT EXISTS meals (
@@ -194,6 +196,8 @@ class Database:
             ("meals", "meal_type", "TEXT"),
             ("meals", "description", "TEXT"),
             ("meals", "created_at", "REAL"),
+            ("users", "parent_id", "TEXT REFERENCES users(id) ON DELETE SET NULL"),
+            ("targets", "norm_kcal", "REAL"),
         )]  # fmt: skip
         if added[1]:
             # Разделов стало больше: прежнего стартового лимита в 40 запросов хватало только на свежие данные.

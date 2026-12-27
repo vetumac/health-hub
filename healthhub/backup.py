@@ -14,7 +14,8 @@ from .google import FOLDER_TYPE, Google, GoogleError
 
 FORMAT = 1
 TABLES = {
-    "targets": ("from_day", "kcal_delta", "protein_g", "fat_g", "carbs_g", "active_factor", "daily_burn_kcal"),
+    "targets": ("from_day", "kcal_delta", "protein_g", "fat_g", "carbs_g", "active_factor", "daily_burn_kcal",
+                "norm_kcal"),
     "meals": ("id", "request_id", "eaten_at", "day", "name", "kcal", "protein_g", "fat_g", "carbs_g",
               "alcohol_g", "nutrients", "items", "source", "confidence", "note", "updated_at",
               "dish_id", "dish_grams", "dish_share", "meal_type", "description", "created_at"),

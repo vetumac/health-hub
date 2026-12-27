@@ -15,6 +15,7 @@ HOME = """
 сервер сохраняет готовые числа.</li>
 <li>Помнит ваши постоянные блюда и то, что вы приготовили: порцию можно записать по названию и весу.</li>
 <li>Считает дефицит или профицит калорий по цели, которую вы задали.</li>
+<li>Ведёт детский профиль: родитель задаёт ребёнку норму и видит, что он съел и сколько осталось.</li>
 <li>По желанию читает ваши данные Garmin: калории, пульс, сон, вес, воду и тренировки.</li>
 <li>Каждую ночь сохраняет копию ваших данных на ваш собственный Google Диск.</li>
 </ul>
@@ -56,7 +57,7 @@ Health Hub, кладёт туда копии ваших данных и удал
 <li>дневник питания, сохранённые блюда, вес и ваши цели;</li>
 <li>если вы подключили Garmin: ключ Garmin и всё, что Garmin отдаёт по нему: показатели здоровья,
 профиль, тренировки с маршрутом, а если вы ведёте их в Garmin, то и дневник питания и календарь цикла;</li>
-<li>адреса приглашённых людей.</li>
+<li>адреса приглашённых людей и то, какой детский профиль к какому родителю привязан.</li>
 </ul>
 <p>Фотографии еды на сервер не попадают. Ключи Google и Garmin хранятся зашифрованными, пароль от Garmin не нужен.
 Сами записи о здоровье и копии на Диске дополнительно не шифруются. Соединение с сервером защищено HTTPS.
@@ -71,14 +72,26 @@ Health Hub, кладёт туда копии ваших данных и удал
 <li><b>Владелец сервера</b> технически может открыть базу. Он делает это только для ремонта и защиты сервера, по вашей
 просьбе или по требованию закона.</li>
 </ul>
-<p>Другие приглашённые ваших данных не видят. Данные не продаются, не идут в рекламу и не используются сервером
+<p>Другие приглашённые ваших данных не видят. Исключение — детский профиль.
+Данные не продаются, не идут в рекламу и не используются сервером
 для обучения ИИ.</p>
+<h2>Детский профиль</h2>
+<p>Владелец сервера может сделать аккаунт своего ребёнка детским и привязать к своему. После этого:</p>
+<ul>
+<li><b>родитель видит дневник питания ребёнка</b>, в том числе прежние записи, съеденное, норму и остаток, может
+добавлять, исправлять и удалять записи о еде;</li>
+<li>норму задаёт только родитель. Вес и данные Garmin ребёнка сервер родителю не показывает;</li>
+<li>данные ребёнка получают и приложения, через которые о них спрашивает родитель;</li>
+<li>ребёнок видит, кто к нему привязан, на странице входа и в чате;</li>
+<li>удалить все данные ребёнка может родитель. Он же может отвязать профиль, и тогда доступ к нему закрывается.</li>
+</ul>
 <p>Health Hub использует и передаёт сведения, полученные из Google API, по правилам
 <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>,
 включая требования Limited Use.</p>
 <h2>Сколько хранятся данные и как их удалить</h2>
 <ul>
-<li>Данные на сервере хранятся, пока вы их не удалите. Напишите в чате: «Удали все мои данные из Health Hub».</li>
+<li>Данные на сервере хранятся, пока вы их не удалите, а данные детского профиля —
+пока их не удалит родитель. Напишите в чате: «Удали все мои данные из Health Hub».</li>
 <li>На Диске остаются копии за последние 14 дней и первая копия каждого месяца, а также подробные данные Garmin
 и файлы тренировок. Удаление с сервера их не затрагивает,
 папку Health Hub вы удаляете сами.</li>
@@ -103,9 +116,16 @@ routes, and, if you keep them in Garmin, food logs and menstrual cycle data. Goo
 encrypted. Health records and Drive backups have no additional encryption. Connections use HTTPS.</p>
 <p><b>Who receives data.</b> Each app you connect, such as Claude, ChatGPT or Gemini, receives the data it
 requests to answer you.
-Google stores the backups in your Drive. The hosting provider runs the server. The server owner can technically open
+Google stores the backups in your Drive. Other invited people cannot see your data, except for child profiles.
+The hosting provider runs the server. The server owner can technically open
 the database and does so only for maintenance and security, at your request, or when required by law. Data is not sold,
 used for advertising, or used by the server to train AI models.</p>
+<p><b>Child profiles.</b> The server owner can turn their own child's account into a child profile linked to theirs.
+The parent then sees the child's food diary, including earlier entries, the amounts eaten, the calorie target and what
+is left, can add, edit and delete food entries, and is the only one who sets the target. The server does not show the
+parent the child's weight or Garmin data. Apps the parent uses to ask about the child also receive that data. The child
+can see who is linked on the sign-in page and in the chat. The parent can delete all of the child's data or unlink
+the profile, which ends the parent's access.</p>
 <p>Health Hub's use and transfer of information received from Google APIs adheres to the
 <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>,
 including the Limited Use requirements.</p>
@@ -129,6 +149,8 @@ TERMS = f"""
 <li>Health Hub — личный некоммерческий сервер. Пользоваться им можно бесплатно и только по приглашению владельца.</li>
 <li>Это не медицинский сервис. Калории и состав еды приблизительны, данные часов тоже. Решения о здоровье, лечении
 и диете принимайте с врачом.</li>
+<li>Детским можно сделать только аккаунт своего ребёнка. Сколько калорий ему нужно, уточните у педиатра.</li>
+<li>У приложений чата есть свои возрастные ограничения, их нужно соблюдать.</li>
 <li>Подключайте только свои аккаунты Google и Garmin и не передавайте доступ другим.</li>
 <li>Сервер работает как есть: возможны ошибки, перерывы и потеря данных. Владелец может изменить или закрыть его
 и отозвать приглашение.</li>
@@ -139,7 +161,9 @@ TERMS = f"""
 <div lang="en">
 <h2>Terms in English</h2>
 <p>Health Hub is a private, non-commercial server, free and available by invitation only. It is not a medical service:
-nutrition and activity figures are estimates, so consult a doctor about health decisions. Connect only your own Google
+nutrition and activity figures are estimates, so consult a doctor about health decisions. Only your own child's account
+may be made a child profile; ask a pediatrician how many calories they need. Chat apps have their own age limits, which
+you must follow. Connect only your own Google
 and Garmin accounts. The server is provided as is, may have errors, interruptions or data loss, and may be changed or
 closed by its owner. You can stop at any time by deleting your data in the chat and removing the connector.
 Health Hub is

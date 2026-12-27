@@ -10,7 +10,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
-from . import pages
+from . import family, pages
 from .auth import LOGIN_TTL, Auth, destination
 from .config import Config
 from .db import Database
@@ -138,6 +138,12 @@ class Web:
             f"дневник питания. Доступ уйдёт на адрес <b>{html.escape(address)}</b>.</p>"
             "<p>Продолжайте, только если вы сами сейчас подключаете это приложение. Иначе закройте страницу.</p>"
         )
+        parent = family.parent_email(self.db, user)
+        if parent:
+            body += (
+                f"<p>Это детский профиль. Родитель ({html.escape(parent)}) видит дневник питания, съеденное и остаток, "
+                "может исправлять записи и задаёт норму калорий.</p>"
+            )
         body += '<p><small><a href="/privacy" target="_blank">Как Health Hub хранит данные</a></small></p>'
         if not user["google_refresh"]:
             body += (
@@ -157,9 +163,14 @@ class Web:
         if user["garmin_key"]:
             body += '<p>Garmin уже подключён.</p><button name="action" value="skip">Разрешить доступ</button></form>'
         else:
+            without = (
+                "Норму калорий задаёт родитель, от часов она не зависит."
+                if parent
+                else "Без них можно записывать еду и вес, а расход калорий Health Hub возьмёт из дневной нормы, "
+                "которую вы зададите в чате."
+            )
             body += (
-                "<h2>Есть часы Garmin?</h2><p>Они не обязательны. Без них можно записывать еду и вес, а расход калорий "
-                "Health Hub возьмёт из дневной нормы, которую вы зададите в чате.</p>"
+                f"<h2>Есть часы Garmin?</h2><p>Они не обязательны. {without}</p>"
                 '<button name="action" value="skip">Продолжить без Garmin</button>'
                 f"<details{' open' if error else ''}><summary>Подключить Garmin</summary>{self.key_field(error)}"
                 '<button name="action" value="key">Подключить Garmin и продолжить</button></details>'
