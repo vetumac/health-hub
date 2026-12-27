@@ -12,7 +12,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from . import backup, balance, nutrition
+from . import backup, balance, dishes, nutrition
 from .auth import LINK_TTL, Auth
 from .catalog import DETAILED, SNAPSHOTS
 from .config import Config
@@ -28,7 +28,21 @@ Health Hub ведёт дневник питания одного человек�
 Еда. Сервер не распознаёт блюда: это делаешь ты. По фото или описанию определи продукты и вес порций, \
 посчитай калории, белки, жиры, углеводы и, если можешь, микроэлементы. Если неясность сильно меняет итог \
 (масло, соус, размер порции), задай один короткий вопрос. Покажи расчёт и вызови log_meal. \
-Неизвестные вещества пропускай, нули вместо них не ставь. Для повторного блюда сначала вызови find_meals.
+Неизвестные вещества пропускай, нули вместо них не ставь. \
+Сохраняй всё, что человек рассказал: точное время, meal_type, полный состав с весом, марку, способ приготовления, \
+его слова в description. Чего не знаешь, не выдумывай и ради полноты не допрашивай. Что человек ел в какой-то день, \
+смотри в get_food_diary.
+
+Сохранённые блюда. Если человек называет блюдо, а не описывает его («съел рагу», «мой обычный завтрак»), сначала \
+вызови find_dishes и записывай через log_dish: числа порции посчитает сервер. Не нашлось — попробуй find_meals. \
+regular — постоянное блюдо с одним и тем же составом. batch — одна конкретная готовка с датой: вчерашнее рагу и рагу \
+прошлой недели — разные записи с разным составом. Подошло несколько блюд или готовка старая — спроси, какое имеется \
+в виду. Не подставляй похожее молча. \
+Когда человек рассказывает, что приготовил, сохрани batch через save_dish: все продукты с весом, масло тоже, и вес \
+готового блюда без посуды. Сырые веса вместо него не складывай: при готовке вода выкипает или впитывается. \
+Не взвесил — сохрани без веса, порции запишешь долей. Сама готовка — ещё не еда: съеденное записывай через log_dish. \
+Если в остаток что-то добавили, сохрани новую готовку: её продукты — это left прежней и добавка, а прежнюю отметь \
+finished. Постоянное блюдо сохраняй, когда человек просит или соглашается.
 
 Баланс. Числа об остатке, дефиците и избытке бери из get_day_balance и get_period_summary, сам их не считай. \
 Тренировки уже входят в активные калории дня, не прибавляй их отдельно. Если в ответе есть problem или \
@@ -50,6 +64,8 @@ REMOVE = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent
 Day = Annotated[date, Field(description="Дата ГГГГ-ММ-ДД")]
 Source = Literal["photo", "description", "weighed", "label"]
 Confidence = Literal["low", "medium", "high"]
+MealType = Literal["breakfast", "lunch", "dinner", "snack"]
+DishKind = Literal["regular", "batch"]
 Kind = Literal[
     "summary", "sleep", "hrv", "weight", "stress", "steps", "hydration", "vo2max", "weight_goal", "wellness_activity",
     "fitness_age", "body_battery", "heart_rate", "hrv_detail", "spo2", "sleep_detail", "food_log", "menstrual_day",
@@ -106,13 +122,21 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         alcohol_g: float = 0,
         items: Annotated[
             list[dict[str, Any]] | None,
-            Field(description="Состав: name, grams и по желанию kcal, protein_g, fat_g, carbs_g"),
+            Field(
+                description="Весь состав: name, grams, kcal, protein_g, fat_g, carbs_g, а также brand и note (как "
+                "приготовлено, этикетка), если известны"
+            ),
         ] = None,
         nutrients: Annotated[
             dict[str, float] | None,
             Field(description=f"Только известные вещества. Поля: {', '.join(nutrition.NUTRIENTS)}"),
         ] = None,
-        note: str | None = None,
+        note: Annotated[str | None, Field(description="Прочее: где, с кем, самочувствие, допущения оценки")] = None,
+        meal_type: MealType | None = None,
+        description: Annotated[
+            str | None,
+            Field(description="Слова человека о еде почти дословно и что видно на фото: оно само не хранится"),
+        ] = None,
     ) -> dict[str, Any]:
         """Записать приём пищи с уже посчитанными калориями и БЖУ и получить остаток на день.
 
@@ -124,7 +148,7 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         user = me()
         meal = dict(name=name, eaten_at=eaten_at, kcal=kcal, protein_g=protein_g, fat_g=fat_g, carbs_g=carbs_g,
                     alcohol_g=alcohol_g, source=source, confidence=confidence, items=items,
-                    nutrients=nutrients, note=note)  # fmt: skip
+                    nutrients=nutrients, note=note, meal_type=meal_type, description=description)  # fmt: skip
         try:
             saved, created = nutrition.log(db, user, request_id, meal)
         except nutrition.InvalidMeal as e:
@@ -147,17 +171,29 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         items: list[dict[str, Any]] | None = None,
         nutrients: dict[str, float] | None = None,
         note: str | None = None,
+        meal_type: MealType | None = None,
+        description: str | None = None,
+        grams: Annotated[float | None, Field(description="Только для записи из log_dish: сколько съедено")] = None,
+        share: Annotated[float | None, Field(description="Только для записи из log_dish: доля блюда")] = None,
     ) -> dict[str, Any]:
-        """Исправить запись о еде. Передай только то, что меняется; items и nutrients заменяются целиком."""
+        """Исправить запись о еде. Передай только то, что меняется; items и nutrients заменяются целиком.
+
+        Для записи из сохранённого блюда меняй количество через grams или share, остальное сервер пересчитает.
+        """
         user = me()
         given = dict(name=name, eaten_at=eaten_at, kcal=kcal, protein_g=protein_g, fat_g=fat_g, carbs_g=carbs_g,
                      alcohol_g=alcohol_g, source=source, confidence=confidence, items=items,
-                     nutrients=nutrients, note=note)  # fmt: skip
+                     nutrients=nutrients, note=note, meal_type=meal_type, description=description)  # fmt: skip
+        changes, warning = {k: v for k, v in given.items() if v is not None}, None
         try:
-            saved = nutrition.update(db, user, meal_id, {k: v for k, v in given.items() if v is not None})
+            if grams is None and share is None:
+                saved = nutrition.update(db, user, meal_id, changes)
+            else:
+                saved, warning = dishes.change_portion(db, user, meal_id, changes, grams, share)
         except nutrition.InvalidMeal as e:
             raise ToolError(str(e)) from e
-        return {"meal": saved, "day": day_result(user, date.fromisoformat(saved["day"]))}
+        return {"meal": saved, **({"warning": warning} if warning else {}),
+                "day": day_result(user, date.fromisoformat(saved["day"]))}  # fmt: skip
 
     @mcp.tool(annotations=REMOVE)
     def delete_meal(meal_id: str) -> dict[str, Any]:
@@ -176,6 +212,165 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
     ) -> dict[str, Any]:
         """Найти прошлые записи о еде, например чтобы записать привычное блюдо ещё раз."""
         return {"meals": nutrition.find(db, me()["id"], query, limit)}
+
+    @mcp.tool(annotations=READ)
+    def get_food_diary(
+        start: Day, end: Annotated[date | None, Field(description="Последний день. Пусто — только start")] = None
+    ) -> dict[str, Any]:
+        """Подробный дневник питания за период до 31 дня: что человек ел, во сколько, порции, состав, описание.
+
+        Для вопросов «что я ел вчера». Отвечай по времени: блюдо, сколько съедено и из чего оно, затем калории и БЖУ,
+        в конце итог дня. Не своди ответ к одним цифрам. День без записей в ответе отсутствует: это «не записано»,
+        а не «не ел».
+        """
+        check_range(start, end or start, 31)
+        user = me()
+        return {"today": str(balance.today(user)),
+                "days": nutrition.diary(db, user["id"], str(start), str(end or start))}  # fmt: skip
+
+    @mcp.tool(annotations=READ)
+    def find_dishes(
+        query: Annotated[
+            str, Field(description="Слова из названия, состава или заметки, лучше без окончаний. Пусто — все блюда")
+        ] = "",
+        include_finished: Annotated[bool, Field(description="Показать и съеденные готовки")] = False,
+        limit: Annotated[int, Field(ge=1, le=50, description="Сколько блюд каждого вида")] = 10,
+    ) -> dict[str, Any]:
+        """Найти сохранённые блюда: regular — постоянные, batches — готовки, сначала новые, с остатком в left.
+
+        Числа блюда относятся ко всему weight_g, рядом есть per_100g. Если по словам ничего нет, вызови без query:
+        человек мог назвать блюдо иначе. left считается по записям человека, без учёта того, что съели другие.
+        """
+        return dishes.find(db, me(), query, include_finished, limit)
+
+    @mcp.tool(annotations=WRITE)
+    def save_dish(
+        request_id: Annotated[
+            str, Field(description="Новый случайный код, например UUID. При повторе того же вызова — прежний")
+        ],
+        kind: Annotated[
+            DishKind, Field(description="regular — постоянное блюдо; batch — одна конкретная готовка, например рагу")
+        ],
+        name: Annotated[str, Field(description="Название, по которому человек его вспомнит")],
+        source: Annotated[Source, Field(description="Откуда числа: фото, описание, кухонные весы, этикетка")],
+        confidence: Annotated[Confidence, Field(description="Насколько точна оценка")],
+        weight_g: Annotated[
+            float | None,
+            Field(
+                description="regular — вес одной порции. batch — вес всего готового блюда без посуды, не сырых "
+                "продуктов. Неизвестен — не указывай"
+            ),
+        ] = None,
+        items: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description="Продукты на всё блюдо: name, grams, kcal, protein_g, fat_g, carbs_g"),
+        ] = None,
+        kcal: Annotated[
+            float | None, Field(description="На весь weight_g, не на 100 г. Пусто — сервер сложит items")
+        ] = None,
+        protein_g: float | None = None,
+        fat_g: float | None = None,
+        carbs_g: float | None = None,
+        alcohol_g: float | None = None,
+        nutrients: Annotated[
+            dict[str, float] | None, Field(description="Известные вещества на всё блюдо, поля как в log_meal")
+        ] = None,
+        cooked_on: Annotated[
+            date | None, Field(description="Только batch: когда приготовлено. Пусто — сегодня")
+        ] = None,
+        note: Annotated[str | None, Field(description="Короткая пометка")] = None,
+        description: Annotated[str | None, Field(description="Рецепт и рассказ человека почти дословно")] = None,
+    ) -> dict[str, Any]:
+        """Сохранить блюдо, чтобы потом записывать порции одним словом. В дневник и баланс оно само не попадает.
+
+        Если у каждого продукта в items есть калории и БЖУ, итог не указывай: сервер сложит сам.
+        """
+        user = me()
+        dish = dict(kind=kind, name=name, weight_g=weight_g, items=items, kcal=kcal, protein_g=protein_g, fat_g=fat_g,
+                    carbs_g=carbs_g, alcohol_g=alcohol_g, nutrients=nutrients, cooked_on=cooked_on, source=source,
+                    confidence=confidence, note=note, description=description)  # fmt: skip
+        try:
+            saved, created = dishes.save(db, user, request_id, dish)
+        except nutrition.InvalidMeal as e:
+            raise ToolError(str(e)) from e
+        return {"dish": saved, "already_saved": not created}
+
+    @mcp.tool(annotations=WRITE)
+    def log_dish(
+        request_id: Annotated[
+            str, Field(description="Новый случайный код, например UUID. При повторе того же вызова — прежний")
+        ],
+        dish_id: Annotated[str, Field(description="id из find_dishes или save_dish")],
+        eaten_at: Annotated[str, Field(description="Когда съедено, ISO 8601. Без пояса — местное время человека")],
+        grams: Annotated[float | None, Field(description="Сколько граммов съедено")] = None,
+        share: Annotated[
+            float | None,
+            Field(
+                description="Вместо граммов. regular — число порций, обычно 1; batch — доля всего блюда, 0.25 — "
+                "четверть кастрюли"
+            ),
+        ] = None,
+        confidence: Annotated[Confidence | None, Field(description="Пусто — как у блюда")] = None,
+        note: str | None = None,
+        meal_type: MealType | None = None,
+        description: Annotated[str | None, Field(description="Слова человека об этой еде почти дословно")] = None,
+    ) -> dict[str, Any]:
+        """Записать съеденную порцию сохранённого блюда и получить остаток на день. Калории и БЖУ считает сервер.
+
+        Укажи что-то одно: grams или share. Если есть warning, передай его человеку.
+        """
+        user = me()
+        try:
+            saved, created, warning = dishes.log(db, user, request_id, dish_id, eaten_at, grams, share,
+                                                 {"confidence": confidence, "note": note, "meal_type": meal_type,
+                                                  "description": description})  # fmt: skip
+        except nutrition.InvalidMeal as e:
+            raise ToolError(str(e)) from e
+        return {"meal": saved, "already_saved": not created, **({"warning": warning} if warning else {}),
+                "day": day_result(user, date.fromisoformat(saved["day"]))}  # fmt: skip
+
+    @mcp.tool(annotations=WRITE)
+    def update_dish(
+        dish_id: str,
+        name: str | None = None,
+        weight_g: float | None = None,
+        items: list[dict[str, Any]] | None = None,
+        kcal: float | None = None,
+        protein_g: float | None = None,
+        fat_g: float | None = None,
+        carbs_g: float | None = None,
+        alcohol_g: float | None = None,
+        nutrients: dict[str, float] | None = None,
+        cooked_on: date | None = None,
+        source: Source | None = None,
+        confidence: Confidence | None = None,
+        note: str | None = None,
+        description: str | None = None,
+        finished: Annotated[bool | None, Field(description="Только batch: доели, раздали или выбросили")] = None,
+    ) -> dict[str, Any]:
+        """Исправить сохранённое блюдо. Передай только то, что меняется; items и nutrients заменяются целиком.
+
+        Исправление готовки (batch) пересчитывает все её порции в дневнике, в том числе за прошлые дни. Записи
+        постоянного блюда (regular) не меняются: чтобы пересчитать одну, повтори её grams или share в update_meal.
+        Новая готовка того же блюда — это новый save_dish, а не исправление старой.
+        """
+        user = me()
+        given = dict(name=name, weight_g=weight_g, items=items, kcal=kcal, protein_g=protein_g, fat_g=fat_g,
+                     carbs_g=carbs_g, alcohol_g=alcohol_g, nutrients=nutrients, cooked_on=cooked_on, source=source,
+                     confidence=confidence, note=note, description=description, finished=finished)  # fmt: skip
+        try:
+            saved, recalculated = dishes.update(db, user, dish_id, {k: v for k, v in given.items() if v is not None})
+        except nutrition.InvalidMeal as e:
+            raise ToolError(str(e)) from e
+        return {"dish": saved, "meals_recalculated": recalculated}
+
+    @mcp.tool(annotations=REMOVE)
+    def delete_dish(dish_id: str) -> dict[str, Any]:
+        """Удалить сохранённое блюдо. Записи в дневнике остаются. Съеденную готовку не удаляй, а отметь finished."""
+        try:
+            return {"deleted": dishes.delete(db, me(), dish_id)}
+        except nutrition.InvalidMeal as e:
+            raise ToolError(str(e)) from e
 
     @mcp.tool(annotations=READ)
     def get_day_balance(
