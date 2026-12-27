@@ -1,6 +1,7 @@
 services:
   app:
     build: .
+    image: health-hub-app
     restart: unless-stopped
     env_file: .env
     environment:

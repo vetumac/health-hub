@@ -95,4 +95,6 @@ if grep -q '^ENCRYPTION_KEY=$' .env; then
   sed -i "s|^ENCRYPTION_KEY=.*|ENCRYPTION_KEY=$key|" .env
   set -x
 fi
+# Команда hh-update и автообновление
+bash deploy/update.sh
 echo 'HEALTH HUB: УСТАНОВКА ЗАВЕРШЕНА'
