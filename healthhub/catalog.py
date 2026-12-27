@@ -110,6 +110,8 @@ SNAPSHOTS = {
 ITEMS = {**DAY_ITEMS, **{k: v[0] for k, v in PROBED.items()}, **ACTIVITY_ITEMS}
 # Объёмные ряды лежат сжатыми отдельно от дневных сводок.
 DETAILED = {"body_battery", *ITEMS}
+# Ряды за день Garmin со временем убирает и отдаёт вместо них пустую заготовку, поэтому наша копия важнее ответа.
+PURGED = {"heart_rate", "hrv_detail", "spo2", "sleep_detail", "body_battery"}
 DATE_FIELDS = ("calendarDate", "summaryDate", "date", "startTimestampLocal", "startDate", "effectiveDate")
 
 
@@ -146,3 +148,10 @@ def by_day(kind: str, body: Any) -> dict[str, Any]:
         else:
             out[day] = row
     return out
+
+
+def poorer(new: Any, old: Any) -> bool:
+    """В новом ответе пусто там, где в сохранённом были данные."""
+    if not new or not isinstance(old, dict) or not isinstance(new, dict):
+        return bool(old) and not new
+    return any(v and not new.get(k) for k, v in old.items() if isinstance(v, (list, dict)))

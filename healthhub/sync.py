@@ -23,8 +23,8 @@ from zoneinfo import ZoneInfo
 
 from . import backup
 from .balance import today
-from .catalog import ACTIVITY_ITEMS, DETAILED, ITEMS, PROBED, RANGES, SNAPSHOTS
-from .db import Database
+from .catalog import ACTIVITY_ITEMS, DETAILED, ITEMS, PROBED, PURGED, RANGES, SNAPSHOTS, poorer
+from .db import Database, unpack
 from .garmin import RESERVE, Garmin, GarminError, Unavailable
 from .google import Google, GoogleError
 
@@ -37,6 +37,7 @@ BACKUP_HOUR = 4
 FLOOR = date(2005, 1, 1)
 PAGE = 40
 AUDIT_EVERY = 30 * 86_400  # как часто перечитывать историю целиком
+MIRROR_DAYS = 120  # давнее Garmin убирает сам: пропажу старого дня не считаем удалением
 RECHECK_AFTER = 20 * HOURLY  # не чаще перезапрашивать подробности изменившегося дня
 MORNING = ("sleep", "hrv", "weight")
 EVENING = tuple(k for k in RANGES if k != "summary")
@@ -84,6 +85,8 @@ class Sync:
                 again = await self.garmin.days(user_id, kind, str(start), str(end))
                 rows |= {d: p for d, p in again.items() if d in known}
                 gone = known - rows.keys()
+                if not RANGES[kind].manual:
+                    gone = {d for d in gone if d >= str(date.today() - timedelta(days=MIRROR_DAYS))}
                 if len(gone) > 3 and len(gone) > len(known) // 2:
                     # Столько руками не удаляют: скорее Garmin перестал отдавать старое. Архив бережём.
                     log.warning("Garmin, пользователь %s, %s: пропало %d дней с %s, оставляем у себя",
@@ -97,10 +100,21 @@ class Sync:
                                     user_id, f"{kind}_detail", day)  # fmt: skip
         for day, payload in rows.items():
             if kind in DETAILED:
-                self.db.put_detail(user_id, kind, day, day, payload)
+                self._put_detail(user_id, kind, day, day, payload)
             else:
                 self.db.put_daily(user_id, kind, day, payload)
         return rows
+
+    def _put_detail(self, user_id: str, kind: str, key: str, day: str, payload: Any) -> None:
+        """Записать подробности. Если Garmin свои ряды уже убрал, сохранённые остаются."""
+        if kind in PURGED:
+            old = self.db.one("SELECT payload FROM garmin_detail WHERE user_id = ? AND kind = ? AND key = ? "
+                              "AND payload IS NOT NULL", user_id, kind, key)  # fmt: skip
+            if old and poorer(payload, unpack(old["payload"])):
+                self.db.run("UPDATE garmin_detail SET fetched_at = ?, retry_at = NULL "
+                            "WHERE user_id = ? AND kind = ? AND key = ?", time.time(), user_id, kind, key)  # fmt: skip
+                return
+        self.db.put_detail(user_id, kind, key, day, payload)
 
     async def store_activities(self, user_id: str, offset: int, limit: int) -> int:
         rows = await self.garmin.activities(user_id, offset, limit)
@@ -415,7 +429,7 @@ class Sync:
 
     async def _fetch_item(self, user_id: str, kind: str, key: str, day: str, now: date) -> bool:
         body = await self.garmin.item(user_id, kind, key, str(now))
-        self.db.put_detail(user_id, kind, key, day, body)
+        self._put_detail(user_id, kind, key, day, body)
         return body is not None
 
     async def _item_step(
