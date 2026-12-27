@@ -373,3 +373,28 @@ def test_old_copies_keep_monthly():
     old = {f["id"] for f in backup.expired(files, "2026-03-01")}
     assert "x" not in old and "2026-01-01" not in old and "2026-02-01" not in old
     assert "2026-01-02" in old and "2026-02-15" not in old
+
+
+def test_series_purged_by_garmin_stay_in_archive(hub, world):
+    hub.connect()
+    load_all(hub)
+    user_id, day = hub.user()["id"], FIRST_DAY + timedelta(days=5)
+    before = {k: hub.db.detail(user_id, k, str(day), str(day)) for k in ("heart_rate", "body_battery")}
+    assert all(before.values())
+    now = datetime.now(UTC).date()
+    world.once = [httpx.Response(200, json={"restingHeartRate": 50, "heartRateValues": None})]
+    hub.run(hub.sync._fetch_item, user_id, "heart_rate", str(day), str(day), now)
+    world.once = [httpx.Response(200, json=[{"date": str(day), "charged": None, "bodyBatteryValuesArray": None}])]
+    hub.run(hub.sync.store, user_id, "body_battery", day, day)
+    assert before == {k: hub.db.detail(user_id, k, str(day), str(day)) for k in before}
+
+
+def test_old_days_missing_in_garmin_are_not_deleted(hub, world):
+    hub.connect()
+    user_id = hub.user()["id"]
+    old = datetime.now(UTC).date() - timedelta(days=300)  # поддельный Garmin так давно ничего не помнит
+    for kind in ("sleep", "hrv", "weight"):
+        hub.db.put_daily(user_id, kind, str(old), {"x": 1})
+        hub.run(hub.sync.store, user_id, kind, old, old)
+    kept = {k for k in ("sleep", "hrv", "weight") if hub.db.daily(user_id, k, str(old), str(old))}
+    assert kept == {"sleep", "hrv"}  # вес вводят и удаляют руками
