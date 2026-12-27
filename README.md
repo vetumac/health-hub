@@ -43,6 +43,7 @@ MCP-сервер для Claude, ChatGPT, Gemini и других чатов. Он
 5. **Чат.** Добавьте адрес `https://ВАШ_ДОМЕН/mcp`, client ID и secret оставьте пустыми.
    - Claude: настройки → Connectors → Add custom connector.
    - ChatGPT: chatgpt.com/plugins → плюс → Add custom MCP server, вход OAuth.
+   - Codex: `codex mcp add health-hub --url https://ваш-домен/mcp`, затем `codex mcp login health-hub`.
    - Gemini: настройки → Connected Apps → Add a custom app.
 
    Откроется вход через Google, затем страницу, где можно подключить Garmin или продолжить без него.

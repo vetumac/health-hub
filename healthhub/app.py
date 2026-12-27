@@ -20,6 +20,7 @@ from .config import Config
 from .db import Database
 from .garmin import Garmin
 from .google import Google
+from .oauth import watch
 from .sync import Sync
 from .web import Web
 
@@ -44,7 +45,7 @@ def create_app(config: Config, http: httpx.AsyncClient | None = None, *, backgro
             required_scopes=[SCOPE],
             validate_token_resource=True,
             client_registration_options=ClientRegistrationOptions(
-                enabled=True, valid_scopes=[SCOPE], default_scopes=[SCOPE]
+                enabled=True, valid_scopes=[SCOPE, "offline_access"], default_scopes=[SCOPE]
             ),
             revocation_options=RevocationOptions(enabled=True),
         ),
@@ -63,6 +64,7 @@ def create_app(config: Config, http: httpx.AsyncClient | None = None, *, backgro
         if isinstance(route, Route) and route.path == "/mcp":
             route.app = CORSMiddleware(route.app, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
                                        expose_headers=["WWW-Authenticate", "Mcp-Session-Id"])  # fmt: skip
+    auth.journal = watch(app)
     app.router.routes.extend(Web(config, db, auth, google, garmin, sync).routes())
     app.state.db, app.state.auth, app.state.sync = db, auth, sync
 
