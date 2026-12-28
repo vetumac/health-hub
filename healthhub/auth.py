@@ -11,6 +11,7 @@ import logging
 import secrets
 import time
 import uuid
+from collections.abc import Collection
 from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
@@ -88,11 +89,19 @@ def redirect_allowed(uri: str) -> bool:
     return bool(parts.scheme) and parts.scheme not in UNSAFE_SCHEMES
 
 
+class App(OAuthClientInformationFull):
+    """Приложение, которому прощаются лишние права в просьбе о входе: выдаём всё равно только SCOPE."""
+
+    def validate_scope(self, requested_scope: str | None) -> list[str] | None:
+        return [SCOPE]
+
+
 class Auth:
     """Реализация OAuthAuthorizationServerProvider. В базе лежат только хэши токенов."""
 
     def __init__(self, db: Database, config: Config):
         self.db, self.config = db, config
+        self.journal: Collection[dict[str, Any]] = ()  # последние шаги входа, см. oauth.py
 
     # --- кому можно пользоваться сервером ---
 
@@ -124,7 +133,7 @@ class Auth:
 
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
         row = self.db.one("SELECT payload FROM oauth_clients WHERE id = ?", client_id)
-        return OAuthClientInformationFull.model_validate_json(self.db.decrypt(row["payload"])) if row else None
+        return App.model_validate_json(self.db.decrypt(row["payload"])) if row else None
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         uris = [str(u) for u in client_info.redirect_uris or []]

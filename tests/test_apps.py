@@ -108,3 +108,32 @@ def test_app_cannot_hide_behind_a_known_address(hub):
     token = hub.token(re.search(r"code=([^&]+)", hub.target(hub.finish(action="skip", trusted="yes")))[1]).json()
     app = hub.call(token["access_token"], "connection_status")["apps"][0]
     assert (app["name"], app["address"]) == ("Чат", "evil.example")
+
+
+@pytest.mark.parametrize("scope", ["health offline_access", "openid email", ""])
+def test_extra_scopes_do_not_break_login(hub, scope):
+    app = hub.client.post("/register", json={
+        "client_name": "ChatGPT", "redirect_uris": CHATGPT, "token_endpoint_auth_method": "none", "scope": scope,
+        "grant_types": ["authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:jwt-bearer"],
+        "response_types": ["code"],
+    })  # fmt: skip
+    assert app.status_code == 201 and app.json()["scope"] == "health"
+    step = hub.client.get("/authorize", params={
+        "client_id": app.json()["client_id"], "redirect_uri": CHATGPT[0], "response_type": "code", "state": "s",
+        "code_challenge": "c" * 43, "code_challenge_method": "S256", "scope": scope,
+    })  # fmt: skip
+    assert "/login?id=" in step.headers["location"]
+
+
+def test_owner_sees_login_steps_without_secrets(hub):
+    access = hub.connect()["access_token"]
+    assert hub.register("javascript:alert(1)").status_code == 400
+    assert hub.token("wrong").status_code == 400
+    steps = hub.call(access, "connection_status")["recent_login_steps"]
+    assert [(s["step"], s["result"]) for s in steps] == [
+        ("register", "ok"), ("authorize", "ok"), ("token", "ok"),
+        ("register", "invalid_redirect_uri"), ("token", "invalid_grant"),
+    ]  # fmt: skip
+    hub.call(access, "manage_access", action="add", email="guest@example.com")
+    guest = hub.connect("guest@example.com")["access_token"]
+    assert "recent_login_steps" not in hub.call(guest, "connection_status")

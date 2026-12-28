@@ -622,6 +622,8 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
             "backup": {"drive_connected": bool(user["google_refresh"]), "last_at": iso(user["last_backup_at"]),
                        "error": user["backup_error"]},
             "apps": [{**a, "refreshed_at": iso(a["refreshed_at"])} for a in await auth.apps(user["id"])],
+            **({"recent_login_steps": [{**step, "at": iso(step["at"])} for step in auth.journal]}
+               if user["email"] == config.owner_email else {}),
         }  # fmt: skip
 
     @mcp.tool(annotations=REMOVE)
