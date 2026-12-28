@@ -109,7 +109,8 @@ SNAPSHOTS = {
 
 ITEMS = {**DAY_ITEMS, **{k: v[0] for k, v in PROBED.items()}, **ACTIVITY_ITEMS}
 # Есть только в полном архиве Garmin, API этого не отдаёт (см. archive.py).
-ARCHIVE_SERIES = {"stress_detail", "respiration"}
+# В body_battery из API лишь несколько точек за день, поэтому частый ряд из архива лежит отдельно.
+ARCHIVE_SERIES = {"stress_detail", "respiration", "body_battery_detail"}
 ARCHIVE_DAYS = {"nutrition_daily", "hydration_log"}
 ARCHIVE_SNAPSHOTS = {"personal_records", "gear"}
 # Объёмные ряды лежат сжатыми отдельно от дневных сводок.

@@ -224,7 +224,7 @@ class Loader:
             }, "heartRateValues")  # fmt: skip
         for day, found in self.series["body_battery"].days(windows):
             total = days[day].get("bodyBattery") or {}
-            self._fill("body_battery", day, {
+            self._fill("body_battery_detail", day, {
                 "date": day, "charged": total.get("chargedValue"), "drained": total.get("drainedValue"),
                 "bodyBatteryValuesArray": [[t, v] for t, v in found.items()],
             }, "bodyBatteryValuesArray")  # fmt: skip

@@ -81,12 +81,13 @@ Kind = Literal[
     "summary", "sleep", "hrv", "weight", "stress", "steps", "hydration", "vo2max", "weight_goal", "wellness_activity",
     "fitness_age", "body_battery", "heart_rate", "hrv_detail", "spo2", "sleep_detail", "food_log", "menstrual_day",
     "menstrual_summary", "day_summary", "profile_settings", "heart_rate_zones", "activity_types",
-    "stress_detail", "respiration", "nutrition_daily", "hydration_log", "personal_records", "gear",
+    "stress_detail", "respiration", "body_battery_detail", "nutrition_daily", "hydration_log",
+    "personal_records", "gear",
 ]  # fmt: skip
 # Сколько дней отдавать за раз: подробные ряды объёмные. Остальное — до 92 дней.
 KIND_DAYS = {"heart_rate": 3, "hrv_detail": 3, "body_battery": 7, "sleep_detail": 1, "spo2": 7, "food_log": 7,
              "menstrual_day": 31, "menstrual_summary": 31, "day_summary": 14, "stress_detail": 3,
-             "respiration": 3}  # fmt: skip
+             "respiration": 3, "body_battery_detail": 3}  # fmt: skip
 SLEEP_FIELDS = (
     "sleepTimeSeconds", "napTimeSeconds", "deepSleepSeconds", "lightSleepSeconds", "remSleepSeconds",
     "awakeSleepSeconds", "sleepStartTimestampLocal", "sleepEndTimestampLocal", "averageRespirationValue",
@@ -447,9 +448,10 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         body_battery, spo2 и food_log (7 дней); day_summary (14 дней); menstrual_day и menstrual_summary (31 день).
         food_log — дневник еды из Garmin. В баланс он не входит, не складывай его с едой из Health Hub.
         Без дат, последнее значение до end: profile_settings, heart_rate_zones, activity_types.
-        Только из загруженного архива Garmin, свежих дней там нет: stress_detail и respiration — стресс и дыхание в
-        течение дня (3 дня); hydration_log — каждая запись о воде; nutrition_daily — съеденные калории из MyFitnessPal,
-        в баланс не входят; personal_records и gear — рекорды и снаряжение, без дат.
+        Только из загруженного архива Garmin, свежих дней там нет: stress_detail, respiration и
+        body_battery_detail — стресс, дыхание и Body Battery в течение дня (3 дня);
+        фазы сна (sleepLevels) в sleep_detail; hydration_log — каждая запись о воде; nutrition_daily — съеденные
+        калории из MyFitnessPal, в баланс не входят; personal_records и gear — рекорды и снаряжение, без дат.
         """
         check_range(start, end, KIND_DAYS.get(kind, 92))
         user = me()
