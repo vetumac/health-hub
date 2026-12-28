@@ -18,7 +18,8 @@ NUTRIENTS = (
     "cholesterol_mg", "sodium_mg", "potassium_mg", "calcium_mg", "iron_mg", "magnesium_mg", "zinc_mg",
     "phosphorus_mg", "iodine_mcg", "selenium_mcg", "vitamin_a_mcg", "vitamin_c_mg", "vitamin_d_mcg",
     "vitamin_e_mg", "vitamin_k_mcg", "vitamin_b1_mg", "vitamin_b2_mg", "vitamin_b3_mg", "vitamin_b6_mg",
-    "folate_mcg", "vitamin_b12_mcg", "caffeine_mg",
+    "folate_mcg", "vitamin_b12_mcg", "caffeine_mg", "vitamin_b5_mg", "biotin_mcg", "choline_mg", "copper_mcg",
+    "manganese_mg", "chromium_mcg", "molybdenum_mcg", "epa_dha_mg",
 )  # fmt: skip
 DISH_LINK = ("dish_id", "dish_grams", "dish_share")
 MEAL_TYPES = ("breakfast", "lunch", "dinner", "snack")

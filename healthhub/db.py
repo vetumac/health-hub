@@ -119,6 +119,39 @@ CREATE TABLE IF NOT EXISTS garmin_daily (
   changed_at REAL,
   PRIMARY KEY (user_id, kind, day)
 );
+CREATE TABLE IF NOT EXISTS supplements (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  request_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  brand TEXT,
+  unit TEXT NOT NULL,
+  nutrients TEXT NOT NULL DEFAULT '{}',
+  other TEXT,
+  daily_amount REAL,
+  note TEXT,
+  stopped INTEGER NOT NULL DEFAULT 0,
+  updated_at REAL NOT NULL,
+  UNIQUE (user_id, request_id)
+);
+CREATE TABLE IF NOT EXISTS supplement_intakes (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  request_id TEXT NOT NULL,
+  supplement_id TEXT NOT NULL,
+  taken_at TEXT NOT NULL,
+  day TEXT NOT NULL,
+  amount REAL NOT NULL,
+  updated_at REAL NOT NULL,
+  UNIQUE (user_id, request_id)
+);
+CREATE INDEX IF NOT EXISTS supplement_intakes_day ON supplement_intakes (user_id, day);
+CREATE TABLE IF NOT EXISTS nutrient_profiles (
+  user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  sex TEXT,
+  birth_year INTEGER,
+  goals TEXT NOT NULL DEFAULT '{}'
+);
 CREATE TABLE IF NOT EXISTS garmin_detail (
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   kind TEXT NOT NULL,
