@@ -130,6 +130,14 @@ def test_archive_fills_everything_api_lacks(hub):
     assert not list(hub.config.data_dir.glob("archives/*"))
 
 
+def test_water_on_the_edge_of_two_files_is_not_doubled(hub):
+    access = hub.connect()["access_token"]
+    glass = {"calendarDate": str(DAY), "timestampLocal": "2026-03-10T00:00:00.0", "valueInML": 250}
+    first, second = {**glass, "uuid": {"uuid": "a"}}, {**glass, "uuid": {"uuid": "b"}}
+    load(hub, access, archive(HydrationLogFile_a_b=[first, second], HydrationLogFile_b_c=[first]))
+    assert len(read(hub, access, "hydration_log")) == 2
+
+
 def test_api_data_wins_and_second_load_changes_nothing(hub):
     access, user_id = hub.connect()["access_token"], hub.user()["id"]
     other, start = DAY + timedelta(days=1), MIDNIGHT + 86_400

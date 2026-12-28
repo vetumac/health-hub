@@ -268,9 +268,12 @@ class Loader:
             if row.get("calendarDate") and food.get("calorie"):
                 eaten = {"source": "MyFitnessPal", "kcal": food["calorie"], "goal_kcal": food.get("calorieGoal")}
                 self._put_day("nutrition_daily", row["calendarDate"], eaten)
-        water = defaultdict(list)
+        water, seen = defaultdict(list), set()
         for row in self.reader.rows(r"HydrationLogFile_[^/]*\.json"):
-            if row.get("calendarDate"):
+            # День на стыке двух файлов Garmin кладёт в оба, записи узнаём по их номеру.
+            number = json.dumps(row.get("uuid"))
+            if row.get("calendarDate") and (number == "null" or number not in seen):
+                seen.add(number)
                 fields = ("timestampLocal", "valueInML", "hydrationSource", "estimatedSweatLossInML", "activityId")
                 water[row["calendarDate"]].append({k: row[k] for k in fields if row.get(k) is not None})
         for day, records in water.items():
