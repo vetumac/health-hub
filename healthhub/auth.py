@@ -32,6 +32,7 @@ from .db import NO_CEILING, Database
 
 SCOPE = "health"
 LOGIN_TTL, CODE_TTL, ACCESS_TTL, REFRESH_TTL, LINK_TTL = 1200, 300, 3600, 90 * 86_400, 900
+ARCHIVE_LINK_TTL = 7200  # архив большой, загрузка может идти долго
 MAX_CLIENTS, MAX_REDIRECTS = 500, 20
 LOOPBACK = ("localhost", "127.0.0.1", "::1")
 # Схемы, которые открывают не приложение, а содержимое самого адреса или файл.

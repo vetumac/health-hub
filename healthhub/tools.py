@@ -13,8 +13,9 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from . import backup, balance, dishes, family, nutrition
-from .auth import LINK_TTL, Auth
-from .catalog import DETAILED, SNAPSHOTS
+from .archive import Archives
+from .auth import ARCHIVE_LINK_TTL, LINK_TTL, Auth
+from .catalog import ARCHIVE_SNAPSHOTS, DETAILED, SNAPSHOTS
 from .config import Config
 from .db import Database, unpack
 from .garmin import GarminError
@@ -80,10 +81,12 @@ Kind = Literal[
     "summary", "sleep", "hrv", "weight", "stress", "steps", "hydration", "vo2max", "weight_goal", "wellness_activity",
     "fitness_age", "body_battery", "heart_rate", "hrv_detail", "spo2", "sleep_detail", "food_log", "menstrual_day",
     "menstrual_summary", "day_summary", "profile_settings", "heart_rate_zones", "activity_types",
+    "stress_detail", "respiration", "nutrition_daily", "hydration_log", "personal_records", "gear",
 ]  # fmt: skip
 # Сколько дней отдавать за раз: подробные ряды объёмные. Остальное — до 92 дней.
 KIND_DAYS = {"heart_rate": 3, "hrv_detail": 3, "body_battery": 7, "sleep_detail": 1, "spo2": 7, "food_log": 7,
-             "menstrual_day": 31, "menstrual_summary": 31, "day_summary": 14}  # fmt: skip
+             "menstrual_day": 31, "menstrual_summary": 31, "day_summary": 14, "stress_detail": 3,
+             "respiration": 3}  # fmt: skip
 SLEEP_FIELDS = (
     "sleepTimeSeconds", "napTimeSeconds", "deepSleepSeconds", "lightSleepSeconds", "remSleepSeconds",
     "awakeSleepSeconds", "sleepStartTimestampLocal", "sleepEndTimestampLocal", "averageRespirationValue",
@@ -102,7 +105,7 @@ def iso(moment: float | None) -> str | None:
     return datetime.fromtimestamp(moment, UTC).isoformat(timespec="minutes") if moment else None
 
 
-def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Sync) -> None:
+def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Sync, archives: Archives) -> None:
     def me() -> dict[str, Any]:
         token = get_access_token()
         user = db.user(token.subject) if token and token.subject else None
@@ -444,10 +447,13 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         body_battery, spo2 и food_log (7 дней); day_summary (14 дней); menstrual_day и menstrual_summary (31 день).
         food_log — дневник еды из Garmin. В баланс он не входит, не складывай его с едой из Health Hub.
         Без дат, последнее значение до end: profile_settings, heart_rate_zones, activity_types.
+        Только из загруженного архива Garmin, свежих дней там нет: stress_detail и respiration — стресс и дыхание в
+        течение дня (3 дня); hydration_log — каждая запись о воде; nutrition_daily — съеденные калории из MyFitnessPal,
+        в баланс не входят; personal_records и gear — рекорды и снаряжение, без дат.
         """
         check_range(start, end, KIND_DAYS.get(kind, 92))
         user = me()
-        if kind in SNAPSHOTS:
+        if kind in SNAPSHOTS or kind in ARCHIVE_SNAPSHOTS:
             row = db.one("SELECT day, payload FROM garmin_daily WHERE user_id = ? AND kind = ? AND day <= ? "
                          "ORDER BY day DESC LIMIT 1", user["id"], kind, str(end))  # fmt: skip
             return {"kind": kind, "days": {row["day"]: json.loads(row["payload"])} if row else {}}
@@ -619,6 +625,7 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
             "garmin": {"connected": True, "updated_at": iso(user["last_sync_at"]), "error": user["garmin_error"],
                        **garmin_history(user["id"])}
             if user["garmin_key"] else {"connected": False, "note": "Не обязателен: дневник питания работает и так"},
+            "garmin_archive": archives.status(user["id"]),
             "backup": {"drive_connected": bool(user["google_refresh"]), "last_at": iso(user["last_backup_at"]),
                        "error": user["backup_error"]},
             "apps": [{**a, "refreshed_at": iso(a["refreshed_at"])} for a in await auth.apps(user["id"])],
@@ -643,6 +650,17 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         """
         link = auth.put("garmin_link", {}, LINK_TTL, me()["id"])
         return {"url": f"{config.public_url}/garmin?id={link}", "valid_minutes": LINK_TTL // 60}
+
+    @mcp.tool(annotations=WRITE)
+    def import_garmin_archive() -> dict[str, Any]:
+        """Дать ссылку для загрузки полного архива Garmin: подробный пульс, стресс, Body Battery и сон за все годы.
+
+        Через API Garmin отдаёт подробные ряды только за последние месяцы. Архив человек запрашивает на
+        garmin.com/account/datamanagement (Request Data Export), ZIP приходит на почту. Уже сохранённое не меняется.
+        Ход и итог загрузки смотри в connection_status, поле garmin_archive.
+        """
+        link = auth.put("archive_link", {}, ARCHIVE_LINK_TTL, me()["id"])
+        return {"url": f"{config.public_url}/garmin/archive?id={link}", "valid_minutes": ARCHIVE_LINK_TTL // 60}
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=True))
     async def backup_now() -> dict[str, Any]:

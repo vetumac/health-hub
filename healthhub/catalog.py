@@ -108,8 +108,12 @@ SNAPSHOTS = {
 }
 
 ITEMS = {**DAY_ITEMS, **{k: v[0] for k, v in PROBED.items()}, **ACTIVITY_ITEMS}
+# Есть только в полном архиве Garmin, API этого не отдаёт (см. archive.py).
+ARCHIVE_SERIES = {"stress_detail", "respiration"}
+ARCHIVE_DAYS = {"nutrition_daily", "hydration_log"}
+ARCHIVE_SNAPSHOTS = {"personal_records", "gear"}
 # Объёмные ряды лежат сжатыми отдельно от дневных сводок.
-DETAILED = {"body_battery", *ITEMS}
+DETAILED = {"body_battery", *ITEMS, *ARCHIVE_SERIES}
 # Ряды за день Garmin со временем убирает и отдаёт вместо них пустую заготовку, поэтому наша копия важнее ответа.
 PURGED = {"heart_rate", "hrv_detail", "spo2", "sleep_detail", "body_battery"}
 DATE_FIELDS = ("calendarDate", "summaryDate", "date", "startTimestampLocal", "startDate", "effectiveDate")

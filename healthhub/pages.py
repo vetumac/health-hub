@@ -4,7 +4,7 @@
 """
 
 LINKS = '<p><a href="/">Health Hub</a> · <a href="/privacy">Конфиденциальность</a> · <a href="/terms">Условия</a></p>'
-UPDATED = "27.12.2026"
+UPDATED = "28.12.2026"
 
 HOME = """
 <p>Health Hub ведёт дневник питания и считает, сколько калорий, белков, жиров и углеводов ещё можно съесть сегодня.
@@ -57,6 +57,8 @@ Health Hub, кладёт туда копии ваших данных и удал
 <li>дневник питания, сохранённые блюда, вес и ваши цели;</li>
 <li>если вы подключили Garmin: ключ Garmin и всё, что Garmin отдаёт по нему: показатели здоровья,
 профиль, тренировки с маршрутом, а если вы ведёте их в Garmin, то и дневник питания и календарь цикла;</li>
+<li>если вы загрузили полный архив Garmin: пульс, стресс, дыхание, сон, вода, калории из MyFitnessPal, рекорды и
+снаряжение из него. Сам файл после разбора удаляется;</li>
 <li>адреса приглашённых людей и то, какой детский профиль к какому родителю привязан.</li>
 </ul>
 <p>Фотографии еды на сервер не попадают. Ключи Google и Garmin хранятся зашифрованными, пароль от Garmin не нужен.
@@ -112,7 +114,9 @@ and delete old ones. Health Hub cannot see your other files or your Google passw
 <p><b>What we store.</b> Your email address, Google account ID, time zone, food diary, saved dishes, weight and targets.
 If you connect
 Garmin, also everything its API provides: health metrics, profile, workouts with
-routes, and, if you keep them in Garmin, food logs and menstrual cycle data. Google and Garmin credentials are stored
+routes, and, if you keep them in Garmin, food logs and menstrual cycle data. If you upload your full Garmin export,
+heart rate, stress, respiration, sleep, hydration, MyFitnessPal calories, records and gear from it; the file itself is
+deleted after processing. Google and Garmin credentials are stored
 encrypted. Health records and Drive backups have no additional encryption. Connections use HTTPS.</p>
 <p><b>Who receives data.</b> Each app you connect, such as Claude, ChatGPT or Gemini, receives the data it
 requests to answer you.
