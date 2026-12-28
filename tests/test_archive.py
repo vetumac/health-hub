@@ -115,7 +115,7 @@ def test_archive_fills_everything_api_lacks(hub):
     ms = (MIDNIGHT + EPOCH) * 1000
     heart = read(hub, access, "heart_rate")
     assert heart["heartRateValues"] == [[ms, 61], [ms + 60_000_000, 90]] and heart["restingHeartRate"] == 50
-    assert read(hub, access, "body_battery")["bodyBatteryValuesArray"] == [[ms + 180_000, 80]]
+    assert read(hub, access, "body_battery_detail")["bodyBatteryValuesArray"] == [[ms + 180_000, 80]]
     assert read(hub, access, "stress_detail")["stressValuesArray"] == [[ms + 180_000, 33], [ms + 360_000, -2]]
     assert read(hub, access, "respiration")["respirationValuesArray"] == [[ms + 60_000, 14.5]]
     levels = read(hub, access, "sleep_detail")["sleepLevels"]
@@ -134,7 +134,7 @@ def test_api_data_wins_and_second_load_changes_nothing(hub):
     access, user_id = hub.connect()["access_token"], hub.user()["id"]
     other, start = DAY + timedelta(days=1), MIDNIGHT + 86_400
     hub.db.put_detail(user_id, "heart_rate", str(DAY), str(DAY), {"heartRateValues": [[1, 60]]})
-    hub.db.put_detail(user_id, "body_battery", str(DAY), str(DAY), {"charged": 77, "bodyBatteryValuesArray": None})
+    hub.db.put_detail(user_id, "body_battery", str(DAY), str(DAY), {"charged": 77, "bodyBatteryValuesArray": [[1, 5]]})
     hub.db.put_detail(user_id, "heart_rate", str(other), str(other), None)  # спрашивали, Garmin ответил пусто
     content = archive(
         fit((55, {253: ("I", MIDNIGHT + 60), 27: ("B", 90)}), (55, {253: ("I", start + 60), 27: ("B", 91)}),
@@ -144,8 +144,9 @@ def test_api_data_wins_and_second_load_changes_nothing(hub):
     assert load(hub, access, content)["added"]["heart_rate"]["from"] == str(other)
     assert read(hub, access, "heart_rate")["heartRateValues"] == [[1, 60]]
     assert read(hub, access, "heart_rate", other)["heartRateValues"][0][1] == 91
-    battery = read(hub, access, "body_battery")
-    assert battery["charged"] == 77 and battery["bodyBatteryValuesArray"][0][1] == 80
+    # Редкие точки из API остаются как есть, частый ряд лежит рядом.
+    assert read(hub, access, "body_battery") == {"charged": 77, "bodyBatteryValuesArray": [[1, 5]]}
+    assert read(hub, access, "body_battery_detail")["bodyBatteryValuesArray"][0][1] == 80
     assert load(hub, access, content)["added"] == {}
 
 
