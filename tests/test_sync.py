@@ -83,6 +83,37 @@ def test_history_loads_in_one_go_and_yields_to_fresh_data(hub, world):
     assert progress["history_minutes_left"] == 0 and progress["history"]["fit"]["saved"] == 59
 
 
+def has_activity(hub, activity_id):
+    return bool(hub.db.one("SELECT 1 FROM activities WHERE id = ?", activity_id))
+
+
+def test_new_activity_arrives_with_hourly_summary(hub, world):
+    hub.connect()
+    user_id = hub.user()["id"]
+    noon = datetime.now(UTC).replace(hour=12)
+    world.deleted = {1000}  # тренировки ещё нет в Garmin
+    hub.run(hub.sync._garmin_tick, hub.user(), noon, time.time())
+    assert hub.user()["last_detail_slot"] and not has_activity(hub, 1000)
+    world.deleted = set()
+    hub.run(hub.sync._garmin_tick, hub.user(), noon, time.time())
+    assert not has_activity(hub, 1000)  # час ещё не прошёл
+    hub.db.update_user(user_id, last_sync_at=time.time() - 3700)
+    hub.run(hub.sync._garmin_tick, hub.user(), noon.replace(hour=13), time.time())
+    assert has_activity(hub, 1000)
+
+
+def test_sync_now_is_not_refused_until_activities_are_checked(hub, world):
+    access = hub.connect()["access_token"]
+    world.status = {"search/activities": 403}
+    assert "не отдал" in hub.call(access, "sync_now")["note"]
+    user = hub.user()
+    assert user["last_sync_at"] > 0 and user["last_activities_at"] == 0 and user["garmin_retry_at"] == 0
+    world.status = {}
+    assert hub.call(access, "sync_now")["note"] == "Обновлено"  # сводка свежая, тренировки нет
+    assert has_activity(hub, 1000)
+    assert "меньше 10 минут" in hub.call(access, "sync_now")["note"]
+
+
 def test_closing_access_stops_loading(hub, world):
     hub.connect()
     user_id = hub.user()["id"]
@@ -112,7 +143,7 @@ def test_ceiling_after_refusal_limits_history_only(hub, world):
     hub.run(hub.sync.load_history, user_id)
     assert len(world.garmin_paths()) == before
     hub.run(hub.sync.refresh, user_id)
-    assert len(world.garmin_paths()) == before + 1
+    assert len(world.garmin_paths()) == before + 2  # сводка и список тренировок
 
 
 def test_ceiling_grows_only_after_full_quiet_day(hub):
