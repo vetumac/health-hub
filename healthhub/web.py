@@ -7,11 +7,12 @@ import time
 from datetime import UTC, datetime
 from zoneinfo import available_timezones
 
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
 from . import family, pages
+from .archive import MAX_ARCHIVE, Archives
 from .auth import LOGIN_TTL, Auth, destination
 from .config import Config
 from .db import Database
@@ -34,10 +35,32 @@ border-radius:8px;text-align:center;font-weight:600}ul{padding-left:20px}li{marg
 padding:4px 12px}small{opacity:.75}
 """
 
+# Файл уходит телом запроса, без формы: так сервер пишет его на диск по частям, а страница показывает ход загрузки.
+UPLOAD = """
+const [f,b,s]=["#file","#send","#state"].map(q=>document.querySelector(q)),u=location.href;
+const wait=async()=>{const r=await fetch(u,{headers:{Accept:"application/json"}});const j=await r.json();
+s.textContent=j.text;if(j.state==="loading")setTimeout(wait,3000);else b.disabled=false};
+b.onclick=()=>{if(!f.files[0]){s.textContent="Сначала выберите файл";return}
+b.disabled=true;const x=new XMLHttpRequest();x.open("PUT",u);
+x.upload.onprogress=e=>{s.textContent="Отправлено "+Math.floor(e.loaded/e.total*100)+"%"};
+x.onerror=()=>{s.textContent="Связь прервалась, попробуйте ещё раз";b.disabled=false};
+x.onload=()=>{let t="Сервер не принял файл";try{t=JSON.parse(x.responseText).text}catch(e){}
+s.textContent=t;if(x.status===202)setTimeout(wait,3000);else b.disabled=false};x.send(f.files[0])};
+"""
+
 
 class Web:
-    def __init__(self, config: Config, db: Database, auth: Auth, google: Google, garmin: Garmin, sync: Sync):
-        self.config, self.db, self.auth = config, db, auth
+    def __init__(
+        self,
+        config: Config,
+        db: Database,
+        auth: Auth,
+        google: Google,
+        garmin: Garmin,
+        sync: Sync,
+        archives: Archives,
+    ):
+        self.config, self.db, self.auth, self.archives = config, db, auth, archives
         self.google, self.garmin, self.sync = google, garmin, sync
         self.started_at = datetime.now(UTC).isoformat(timespec="seconds")
         self.cookie = "__Host-login" if config.secure else "login"
@@ -53,19 +76,22 @@ class Web:
             Route("/finish", self.finish, methods=["POST"]),
             Route("/garmin", self.garmin_page),
             Route("/garmin", self.garmin_save, methods=["POST"]),
+            Route("/garmin/archive", self.archive_page),
+            Route("/garmin/archive", self.archive_save, methods=["PUT"]),
         ]
 
-    def page(self, title: str, body: str, status: int = 200, head: str = "") -> HTMLResponse:
+    def page(self, title: str, body: str, status: int = 200, head: str = "", script: str = "") -> HTMLResponse:
         nonce = secrets.token_urlsafe(16)
         text = (
             f'<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>{html.escape(title)}</title>'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<style nonce="{nonce}">{STYLE}</style>{head}</head><body><main><h1>{html.escape(title)}</h1>{body}</main>'
             f'<script nonce="{nonce}">for(const i of document.querySelectorAll("[name=timezone]"))'
-            "i.value=Intl.DateTimeFormat().resolvedOptions().timeZone</script></body></html>"
+            f"i.value=Intl.DateTimeFormat().resolvedOptions().timeZone;{script}</script></body></html>"
         )
         return HTMLResponse(text, status, headers={
             "Content-Security-Policy": f"default-src 'none'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; "
+            f"connect-src {"'self'" if script else "'none'"}; "
             "form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
             "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
         })  # fmt: skip
@@ -284,3 +310,70 @@ class Web:
         else:
             text = "<p>Ключ принят. Можно вернуться в чат: данные начнут появляться в течение пары минут.</p>"
         return self.page("Garmin подключён", text)
+
+    # --- полный архив Garmin ---
+
+    def archive_text(self, user_id: str) -> tuple[str, str]:
+        status = self.archives.status(user_id)
+        if status["state"] == "loading":
+            return "loading", "Архив принят, сервер разбирает его. Это займёт несколько минут, страницу можно закрыть."
+        if status["state"] == "failed":
+            return "failed", status["error"]
+        if status["state"] == "none":
+            return "none", ""
+        pulse = status["added"].get("heart_rate")
+        added = (
+            f"добавлен подробный пульс за дни: {pulse['records']}" if pulse else "нового подробного пульса в нём нет"
+        )
+        return "done", f"Архив загружен: {added}. Подробности спросите в чате."
+
+    async def archive_page(self, request: Request) -> Response:
+        data = self.auth.peek("archive_link", request.query_params.get("id", ""))
+        if data is None:
+            return self.expired()
+        state, text = self.archive_text(data["user_id"])
+        if "application/json" in request.headers.get("accept", ""):
+            return JSONResponse({"state": state, "text": text}, headers={"Cache-Control": "no-store"})
+        user = self.db.user(data["user_id"])
+        assert user is not None
+        body = (
+            f"<p>Аккаунт Health Hub: <b>{html.escape(user['email'])}</b></p>"
+            "<p>Выберите ZIP, который прислал Garmin, целиком, не распаковывая. Сервер возьмёт из него "
+            "подробный пульс, стресс, Body Battery, дыхание и фазы сна. То, что уже сохранено, не изменится.</p>"
+            '<input id="file" type="file" accept=".zip,application/zip"><button id="send">Загрузить архив</button>'
+            f'<p id="state" role="status">{html.escape(text)}</p>'
+        )
+        return self.page("Архив Garmin", body, script=UPLOAD)
+
+    async def archive_save(self, request: Request) -> Response:
+        def answer(text: str, status: int) -> JSONResponse:
+            return JSONResponse({"text": text}, status, headers={"Cache-Control": "no-store"})
+
+        data = self.auth.peek("archive_link", request.query_params.get("id", ""))
+        if data is None:
+            return answer("Ссылка устарела, попросите в чате новую.", 403)
+        user_id, length = data["user_id"], request.headers.get("content-length", "")
+        if not length.isdigit():
+            return answer("Не указан размер файла.", 411)
+        if int(length) > MAX_ARCHIVE:
+            return answer("Файл больше 1 ГБ, такой сервер не примет.", 413)
+        if not self.archives.room_for(int(length)):
+            return answer("На сервере не хватает места на диске.", 507)
+        if user_id in self.archives.busy:
+            return answer("Предыдущий архив ещё загружается.", 409)
+        self.archives.busy.add(user_id)
+        path, started = self.archives.path(user_id), False
+        try:
+            # Длину тела проверяет сам веб-сервер: больше заявленного он не передаст.
+            with path.open("wb") as file:
+                async for chunk in request.stream():
+                    file.write(chunk)
+            self.archives.start(user_id)
+            started = True
+        except ClientDisconnect:
+            return answer("Связь прервалась.", 400)
+        finally:
+            if not started:
+                path.unlink(missing_ok=True)
+                self.archives.busy.discard(user_id)
+        return answer(self.archive_text(user_id)[1], 202)

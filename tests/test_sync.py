@@ -9,7 +9,7 @@ import pytest
 from conftest import FIRST_DAY
 
 from healthhub import backup
-from healthhub.catalog import ITEMS, RANGES, SNAPSHOTS
+from healthhub.catalog import ARCHIVE_DAYS, ARCHIVE_SERIES, ARCHIVE_SNAPSHOTS, ITEMS, RANGES, SNAPSHOTS
 from healthhub.db import NO_CEILING
 
 
@@ -345,7 +345,9 @@ def test_every_kind_is_readable(hub):
     day = str(datetime.now(UTC).date() - timedelta(days=3))
     tools = hub.rpc(access, "tools/list").json()["result"]["tools"]
     kinds = next(t for t in tools if t["name"] == "get_health_data")["inputSchema"]["properties"]["kind"]["enum"]
-    assert set(kinds) == set(RANGES) | set(ITEMS) - {"activity_detail", "activity_workouts"} | set(SNAPSHOTS)
+    assert set(kinds) == set(RANGES) | set(ITEMS) - {"activity_detail", "activity_workouts"} | set(SNAPSHOTS) | (
+        ARCHIVE_SERIES | ARCHIVE_DAYS | ARCHIVE_SNAPSHOTS
+    )
     for kind in kinds:
         end = str(datetime.now(UTC).date()) if kind in SNAPSHOTS else day
         found = hub.call(access, "get_health_data", kind=kind, start=end, end=end)["days"]

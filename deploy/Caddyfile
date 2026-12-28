@@ -1,6 +1,11 @@
 {$DOMAIN} {
 	header Strict-Transport-Security "max-age=31536000"
-	request_body {
+	@archive path /garmin/archive
+	@other not path /garmin/archive
+	request_body @archive {
+		max_size 1GB
+	}
+	request_body @other {
 		max_size 2MB
 	}
 	reverse_proxy app:8000

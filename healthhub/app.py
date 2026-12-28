@@ -15,6 +15,7 @@ from starlette.middleware.cors import CORSMiddleware
 from starlette.routing import Route
 
 from . import tools
+from .archive import Archives
 from .auth import SCOPE, Auth
 from .config import Config
 from .db import Database
@@ -33,6 +34,7 @@ def create_app(config: Config, http: httpx.AsyncClient | None = None, *, backgro
     garmin = Garmin(http, db, config.garmin_base_url, config.garmin_interval)
     sync = Sync(db, garmin, google, config.data_dir)
     auth = Auth(db, config)
+    archives = Archives(db, config.data_dir)
 
     mcp = MCPServer(
         name="health-hub",
@@ -50,7 +52,7 @@ def create_app(config: Config, http: httpx.AsyncClient | None = None, *, backgro
             revocation_options=RevocationOptions(enabled=True),
         ),
     )
-    tools.register(mcp, config, db, auth, sync)
+    tools.register(mcp, config, db, auth, sync, archives)
     app = mcp.streamable_http_app(
         stateless_http=True,
         json_response=True,
@@ -65,8 +67,8 @@ def create_app(config: Config, http: httpx.AsyncClient | None = None, *, backgro
             route.app = CORSMiddleware(route.app, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"],
                                        expose_headers=["WWW-Authenticate", "Mcp-Session-Id"])  # fmt: skip
     auth.journal = watch(app)
-    app.router.routes.extend(Web(config, db, auth, google, garmin, sync).routes())
-    app.state.db, app.state.auth, app.state.sync = db, auth, sync
+    app.router.routes.extend(Web(config, db, auth, google, garmin, sync, archives).routes())
+    app.state.db, app.state.auth, app.state.sync, app.state.archives = db, auth, sync, archives
 
     inner = app.router.lifespan_context
 
