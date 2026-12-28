@@ -22,6 +22,10 @@ TABLES = {
     "dishes": ("id", "request_id", "kind", "name", "cooked_on", "weight_g", "kcal", "protein_g", "fat_g", "carbs_g",
                "alcohol_g", "nutrients", "items", "source", "confidence", "note", "description", "finished",
                "updated_at"),
+    "supplements": ("id", "request_id", "name", "brand", "unit", "nutrients", "other", "daily_amount", "note",
+                    "stopped", "updated_at"),
+    "supplement_intakes": ("id", "request_id", "supplement_id", "taken_at", "day", "amount", "updated_at"),
+    "nutrient_profiles": ("sex", "birth_year", "goals"),
     "garmin_daily": ("kind", "day", "payload", "fetched_at"),
     "activities": ("id", "day", "payload"),
 }  # fmt: skip
@@ -106,7 +110,7 @@ def restore(db: Database, user_id: str, content: bytes) -> dict[str, int]:
                 if table == "garmin_daily" and row["kind"] == "heart_rate":  # так ряд пульса лежал в старых копиях
                     db.put_detail(user_id, row["kind"], row["day"], row["day"], json.loads(row["payload"]))
                     continue
-                if table in ("meals", "dishes"):
+                if table in ("meals", "dishes", "supplements", "supplement_intakes"):
                     owner = db.one(f"SELECT user_id FROM {table} WHERE id = ?", row["id"])
                     if owner and owner["user_id"] != user_id:
                         raise ValueError("Копия принадлежит другому человеку")

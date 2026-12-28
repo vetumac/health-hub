@@ -2,7 +2,7 @@
 
 import json
 import time
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Any, Literal
 from zoneinfo import available_timezones
 
@@ -12,7 +12,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from . import backup, balance, dishes, family, nutrition
+from . import backup, balance, dishes, family, micronutrients, nutrition
 from .archive import Archives
 from .auth import ARCHIVE_LINK_TTL, LINK_TTL, Auth
 from .catalog import ARCHIVE_SNAPSHOTS, DETAILED, SNAPSHOTS
@@ -27,9 +27,11 @@ Health Hub ведёт дневник питания одного человек�
 по желанию: многие пользуются сервером без них, и это нормально.
 
 Еда. Сервер не распознаёт блюда: это делаешь ты. По фото или описанию определи продукты и вес порций, \
-посчитай калории, белки, жиры, углеводы и, если можешь, микроэлементы. Если неясность сильно меняет итог \
+посчитай калории, белки, жиры, углеводы, витамины и минералы. Если неясность сильно меняет итог \
 (масло, соус, размер порции), задай один короткий вопрос. Покажи расчёт и вызови log_meal. \
-Неизвестные вещества пропускай, нули вместо них не ставь. \
+Витамины и минералы оценивай по каждому продукту так же, как калории: по типичному составу из таблиц (например \
+USDA) на съеденный вес, с учётом готовки, и сложи в nutrients. Старайся пройти весь список полей. Ноль ставь, только \
+если вещества в еде действительно нет (B12 в овощах). Не можешь оценить — пропусти поле: пропуск значит «неизвестно». \
 Сохраняй всё, что человек рассказал: точное время, meal_type, полный состав с весом, марку, способ приготовления, \
 его слова в description. Чего не знаешь, не выдумывай и ради полноты не допрашивай. Что человек ел в какой-то день, \
 смотри в get_food_diary.
@@ -44,6 +46,16 @@ regular — постоянное блюдо с одним и тем же сос�
 Не взвесил — сохрани без веса, порции запишешь долей. Сама готовка — ещё не еда: съеденное записывай через log_dish. \
 Если в остаток что-то добавили, сохрани новую готовку: её продукты — это left прежней и добавка, а прежнюю отметь \
 finished. Постоянное блюдо сохраняй, когда человек просит или соглашается.
+
+Витамины и добавки. Чего хватает и чего не хватает, бери из get_nutrient_report, сам не складывай: nutrients в \
+get_day_balance и дневнике — это только еда, без добавок. Судить лучше по неделе и больше, один день мало что значит. \
+Называй low, а про not_enough_data говори, что данных мало, а не что вещества не хватает. По low предложи обычные \
+продукты. Это оценка рациона, а не анализ: дефицит не диагностируй, дозы и новые добавки не назначай, с above_limit \
+советуй сверить дозу с врачом. Витамин D из солнца сервер не видит. \
+Добавку сохраняй один раз через save_supplement, состав бери с этикетки или фото на одну капсулу, таблетку или мерную \
+ложку, единицы переводи сам (витамин D: 40 МЕ = 1 мкг). Не знаешь состава — попроси фото этикетки, не выдумывай. \
+Приём записывай через log_supplements, когда человек сказал, что принял: сама по себе добавка не засчитывается. \
+«Выпил все витамины» — это добавки с daily_amount. Протеин, гейнер и батончики — это еда, их записывай через log_meal.
 
 Баланс. Числа об остатке, дефиците и избытке бери из get_day_balance и get_period_summary, сам их не считай. \
 Тренировки уже входят в активные калории дня, не прибавляй их отдельно. Если в ответе есть problem или \
@@ -162,7 +174,11 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         ] = None,
         nutrients: Annotated[
             dict[str, float] | None,
-            Field(description=f"Только известные вещества. Поля: {', '.join(nutrition.NUTRIENTS)}"),
+            Field(
+                description="Витамины и минералы на всю порцию, оценка по типичному составу продуктов. Чего не можешь "
+                "оценить, пропусти. folate_mcg — в DFE, vitamin_a_mcg — в RAE, vitamin_b3_mg — в NE, epa_dha_mg — "
+                f"сумма EPA и DHA. Поля: {', '.join(nutrition.NUTRIENTS)}"
+            ),
         ] = None,
         note: Annotated[str | None, Field(description="Прочее: где, с кем, самочувствие, допущения оценки")] = None,
         meal_type: MealType | None = None,
@@ -177,7 +193,7 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         Продукты, вес порций, калории и БЖУ определи сам по фото или описанию. Если неясность сильно меняет
         итог (масло, соус, размер порции), сначала задай один вопрос. Числа относятся ко всей съеденной порции.
         Сервер отклонит запись, если калории не сходятся с белками × 4 + углеводами × 4 + жирами × 9 +
-        алкоголем × 7. Чего не знаешь о витаминах и минералах — не указывай.
+        алкоголем × 7. Заполни и nutrients: без них не видно, каких витаминов и минералов человеку не хватает.
         """
         user = person(child)
         meal = dict(name=name, eaten_at=eaten_at, kcal=kcal, protein_g=protein_g, fat_g=fat_g, carbs_g=carbs_g,
@@ -311,7 +327,7 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         carbs_g: float | None = None,
         alcohol_g: float | None = None,
         nutrients: Annotated[
-            dict[str, float] | None, Field(description="Известные вещества на всё блюдо, поля как в log_meal")
+            dict[str, float] | None, Field(description="Витамины и минералы на всё блюдо, поля как в log_meal")
         ] = None,
         cooked_on: Annotated[
             date | None, Field(description="Только batch: когда приготовлено. Пусто — сегодня")
@@ -435,6 +451,164 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         if start >= balance.today(user):
             raise ToolError("В периоде нет ни одного законченного дня")
         return balance.period(db, user, start, end)
+
+    @mcp.tool(annotations=READ)
+    def get_nutrient_report(
+        start: Annotated[date | None, Field(description="Пусто — последние 7 законченных дней")] = None,
+        end: Annotated[date | None, Field(description="Последний день. Пусто — только start")] = None,
+        child: Child = None,
+    ) -> dict[str, Any]:
+        """Каких витаминов и минералов хватает, а каких нет: в среднем за день, из еды и добавок, рядом с нормой.
+
+        Для вопросов «чего мне не хватает». Период до 92 дней; сегодня считается, только если спросить один этот день.
+        summary: enough — норма набрана; low — меньше нормы, сначала самое низкое; not_enough_data — в записях о еде
+        вещество почти не указано, вывод делать нельзя; above_limit — выше безопасного предела; left_for_today — ещё не
+        набрано сегодня. food_data_share — для какой доли калорий вещество известно. limit_applies_to: supplements —
+        предел только для добавок. Предел vitamin_b3_mg относится к никотиновой кислоте, у никотинамида он намного выше.
+        Нормы — для взрослых, не для беременных и кормящих: им личные нормы называет врач.
+        meals_with_gaps — записи, где не указано больше половины веществ. Предложи дополнить их через
+        update_meal: возьми прежние nutrients из дневника и передай вместе с новыми.
+        Если есть dish_id, дополни само блюдо через update_dish.
+        """
+        user = person(child)
+        now = balance.today(user)
+        if start is None:
+            if end is not None:
+                raise ToolError("Укажи start")
+            start, end = now - timedelta(days=7), now - timedelta(days=1)
+        end = end or start
+        check_range(start, end, 92)
+        if start > now or (start == now and end > now):
+            raise ToolError("Этот период ещё не наступил")
+        return micronutrients.report(db, user, start, end)
+
+    @mcp.tool(annotations=WRITE)
+    def set_nutrient_norms(
+        sex: Literal["male", "female"] | None = None,
+        birth_year: Annotated[int | None, Field(description="Год рождения")] = None,
+        goals: Annotated[
+            dict[str, float] | None,
+            Field(description="Личные нормы в день от врача или самого человека. Поля как в log_meal, 0 — убрать"),
+        ] = None,
+    ) -> dict[str, Any]:
+        """Задать пол и год рождения, по ним сервер подберёт нормы витаминов и минералов, или личные нормы.
+
+        Передай только то, что меняется. Личные нормы сам не придумывай. Действует и на прошлые дни.
+        """
+        user = me()
+        if user["parent_id"]:
+            raise ToolError("Это детский профиль: нормы здесь только для взрослых, для ребёнка их назовёт педиатр")
+        try:
+            return {"profile": micronutrients.set_profile(db, user, sex, birth_year, goals)}
+        except nutrition.InvalidMeal as e:
+            raise ToolError(str(e)) from e
+
+    @mcp.tool(annotations=READ)
+    def get_supplements(
+        start: Annotated[date | None, Field(description="Приёмы с этого дня. Пусто — сегодня")] = None,
+        end: Annotated[date | None, Field(description="Последний день. Пусто — только start")] = None,
+        include_stopped: Annotated[bool, Field(description="Показать и те, что человек больше не пьёт")] = False,
+    ) -> dict[str, Any]:
+        """Добавки и витамины человека с составом, их приёмы за период до 92 дней и что сегодня ещё не отмечено."""
+        user = me()
+        start = start or end or balance.today(user)
+        check_range(start, end or start, 92)
+        return micronutrients.listing(db, user, start, end or start, include_stopped)
+
+    @mcp.tool(annotations=WRITE)
+    def save_supplement(
+        request_id: Annotated[
+            str, Field(description="Новый случайный код, например UUID. При повторе того же вызова — прежний")
+        ],
+        name: Annotated[str, Field(description="Название, по которому человек её вспомнит")],
+        unit: Annotated[str, Field(description="Одна единица: капсула, таблетка, капля, мерная ложка 5 г")],
+        nutrients: Annotated[
+            dict[str, float] | None,
+            Field(
+                description="Сколько веществ в ОДНОЙ единице, поля как в log_meal. На этикетке часто указана порция из "
+                "нескольких капсул: раздели. Бери чистое вещество, а не соль: магний, а не цитрат магния"
+            ),
+        ] = None,
+        brand: str | None = None,
+        other: Annotated[
+            str | None, Field(description="Чего нет в списке полей, на одну единицу: креатин 5 г, коллаген 10 г")
+        ] = None,
+        daily_amount: Annotated[
+            float | None, Field(description="Сколько единиц в день человек пьёт обычно. Пусто — не каждый день")
+        ] = None,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        """Сохранить витамин или добавку с составом. Приём этим не записывается, для него есть log_supplements.
+
+        Другой производитель или дозировка — это новая добавка, а прежнюю отметь stopped.
+        """
+        given = dict(name=name, unit=unit, nutrients=nutrients, brand=brand, other=other, daily_amount=daily_amount,
+                     note=note)  # fmt: skip
+        try:
+            saved, created = micronutrients.save(db, me(), request_id, given)
+        except nutrition.InvalidMeal as e:
+            raise ToolError(str(e)) from e
+        return {"supplement": saved, "already_saved": not created}
+
+    @mcp.tool(annotations=WRITE)
+    def update_supplement(
+        supplement_id: str,
+        name: str | None = None,
+        unit: str | None = None,
+        nutrients: dict[str, float] | None = None,
+        brand: str | None = None,
+        other: str | None = None,
+        daily_amount: Annotated[float | None, Field(description="0 — больше не каждый день")] = None,
+        note: str | None = None,
+        stopped: Annotated[bool | None, Field(description="Человек больше её не пьёт. Прошлые приёмы остаются")] = None,
+    ) -> dict[str, Any]:
+        """Исправить добавку. Передай только то, что меняется; nutrients заменяются целиком.
+
+        Исправленный состав действует и на прошлые приёмы. Если сменился сам продукт, сохрани новую добавку.
+        """
+        given = dict(name=name, unit=unit, nutrients=nutrients, brand=brand, other=other, daily_amount=daily_amount,
+                     note=note, stopped=stopped)  # fmt: skip
+        changes = {k: v for k, v in given.items() if v is not None}
+        try:
+            return {"supplement": micronutrients.update(db, me(), supplement_id, changes)}
+        except nutrition.InvalidMeal as e:
+            raise ToolError(str(e)) from e
+
+    @mcp.tool(annotations=WRITE)
+    def log_supplements(
+        request_id: Annotated[
+            str, Field(description="Новый случайный код, например UUID. При повторе того же вызова — прежний")
+        ],
+        taken: Annotated[
+            list[dict[str, Any]],
+            Field(
+                description="Что принято: supplement_id из get_supplements и amount — число единиц. Без amount берётся "
+                "daily_amount добавки или 1"
+            ),
+        ],
+        taken_at: Annotated[str | None, Field(description="ISO 8601, местное время. Пусто — сейчас")] = None,
+    ) -> dict[str, Any]:
+        """Записать, что человек принял добавки. Можно сразу несколько.
+
+        above_limit — что за этот день выше безопасного предела с учётом еды: скажи об этом спокойно.
+        """
+        user = me()
+        try:
+            saved, created, day = micronutrients.take(db, user, request_id, taken, taken_at)
+        except nutrition.InvalidMeal as e:
+            raise ToolError(str(e)) from e
+        above = micronutrients.above_limit(db, user, day)
+        return {"intakes": saved, "already_saved": not created, **({"above_limit": above} if above else {})}
+
+    @mcp.tool(annotations=REMOVE)
+    def delete_supplement_intake(
+        intake_id: Annotated[str, Field(description="id приёма из get_supplements")],
+    ) -> dict[str, Any]:
+        """Удалить ошибочную запись о приёме добавки. Сама добавка остаётся."""
+        try:
+            return {"deleted": micronutrients.delete_intake(db, me()["id"], intake_id)}
+        except nutrition.InvalidMeal as e:
+            raise ToolError(str(e)) from e
 
     @mcp.tool(annotations=READ)
     def get_health_data(kind: Kind, start: Day, end: Day) -> dict[str, Any]:
