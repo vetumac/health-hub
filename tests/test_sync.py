@@ -251,6 +251,36 @@ def test_monthly_audit_mirrors_late_edits_and_deletions(hub, world):
     assert not [p for p in world.garmin_paths() if p.endswith(("dailySleep", "dailyHeartRate"))]
 
 
+def test_year_of_activities_comes_in_one_answer(hub):
+    access = hub.connect()["access_token"]
+    user_id, now = hub.user()["id"], datetime.now(UTC).date()
+    for i in range(500):
+        kind = "hiit" if i % 100 == 0 else "running"
+        day = str(now - timedelta(days=i // 2))  # по две тренировки в день
+        row = {"activityId": i, "activityName": f"Минск: бег {i}", "startTimeLocal": f"{day} {20 - i % 2}:00:00",
+               "distance": None if kind == "hiit" else 10012.34021, "duration": 3601.123456, "calories": 612.0,
+               "movingDuration": 3590.123456, "bmrCalories": 71.0, "averageHR": 151.0, "maxHR": 171.0,
+               "averageSpeed": 2.7801234567, "elevationGain": 41.0, "avgPower": 301.0, "steps": 9876,
+               "aerobicTrainingEffect": 3.2000000476837, "anaerobicTrainingEffect": 0.1, "vO2MaxValue": 51.0,
+               "activityType": {"typeKey": kind}, "ownerProfileImageUrlSmall": "https://x"}  # fmt: skip
+        hub.db.run("INSERT INTO activities (user_id, id, day, payload) VALUES (?, ?, ?, ?)",
+                   user_id, i, day, json.dumps(row))  # fmt: skip
+    ask = {"start": str(now - timedelta(days=365)), "end": str(now)}
+    out = hub.call(access, "get_activities", **ask)
+    assert out["count"] == len(out["rows"]) == 500
+    ids = out["columns"].index("activityId")
+    assert [r[ids] for r in out["rows"]] == list(range(500))  # все по разу, сначала новые
+    assert out["by_type"]["hiit"] == {"count": 5, "distance": 0, "duration": 18006, "calories": 3060}
+    assert out["by_type"]["running"]["distance"] == round(495 * 10012.34021)
+    assert (
+        out["rows"][0][out["columns"].index("distance")] is None and "ownerProfileImageUrlSmall" not in out["columns"]
+    )
+    raw = hub.rpc(access, "tools/call", {"name": "get_activities", "arguments": ask}).json()["result"]
+    assert len(raw["content"][0]["text"]) < 100_000  # больше чат может не принять
+    empty = hub.call(access, "get_activities", start="2001-01-01", end="2001-01-02")
+    assert empty == {"count": 0, "by_type": {}, "columns": [], "rows": []}
+
+
 def test_page_shift_does_not_delete_living_activities(hub, world):
     hub.connect()
     load_all(hub)

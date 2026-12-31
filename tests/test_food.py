@@ -49,6 +49,11 @@ def test_edit_find_delete(hub, access):
     fixed = hub.call(access, "update_meal", meal_id=meal_id, kcal=608, fat_g=24)
     assert fixed["meal"]["kcal"] == 608 and fixed["meal"]["items"][0]["name"] == "Гречка"
     assert hub.call(access, "find_meals", query="ГРЕЧКА кур")["meals"][0]["id"] == meal_id
+    assert "more" not in hub.call(access, "find_meals", limit=1)
+    second = hub.call(access, "log_meal", **{**MEAL, "request_id": "second"})["meal"]["id"]
+    cut = hub.call(access, "find_meals", limit=1)
+    assert len(cut["meals"]) == 1 and cut["more"]
+    hub.call(access, "delete_meal", meal_id=second)
     assert hub.call(access, "delete_meal", meal_id=meal_id)["day"]["eaten"]["kcal"] == 0
 
 

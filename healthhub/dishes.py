@@ -186,6 +186,8 @@ def find(db: Database, user: dict[str, Any], query: str, include_finished: bool,
         found = out["batches" if row["kind"] == "batch" else "regular"]
         if len(found) < limit:
             found.append(dish)
+        else:
+            out["more"] = True
     if hidden:
         out["finished_batches_hidden"] = hidden
     return out
