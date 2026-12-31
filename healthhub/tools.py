@@ -12,7 +12,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from . import backup, balance, dishes, family, micronutrients, nutrition
+from . import backup, balance, dishes, family, micronutrients, nutrition, totals
 from .archive import Archives
 from .auth import ARCHIVE_LINK_TTL, LINK_TTL, Auth
 from .catalog import ARCHIVE_SNAPSHOTS, DETAILED, SNAPSHOTS
@@ -57,8 +57,12 @@ get_day_balance и дневнике — это только еда, без до�
 Приём записывай через log_supplements, когда человек сказал, что принял: сама по себе добавка не засчитывается. \
 «Выпил все витамины» — это добавки с daily_amount. Протеин, гейнер и батончики — это еда, их записывай через log_meal.
 
-Баланс. Числа об остатке, дефиците и избытке бери из get_day_balance и get_period_summary, сам их не считай. \
-Тренировки уже входят в активные калории дня, не прибавляй их отдельно. Если в ответе есть problem или \
+Итоги. «Сколько всего», «в среднем», «за месяц, год или всё время», «сравни месяцы» — это get_totals: тренировки, \
+калории, еда, шаги, сон, вес и остальное за период любой длины. Сам не складывай и длинный период на части не дели. \
+Отдельные тренировки списком — get_activities.
+
+Баланс. Числа об остатке, дефиците и избытке бери из get_day_balance, get_period_summary и get_totals, сам их не \
+считай. Тренировки уже входят в активные калории дня, не прибавляй их отдельно. Если в ответе есть problem или \
 garmin_updated_at давний, скажи об этом.
 
 Без Garmin. Расход берётся из дневной нормы daily_burn_kcal. Если get_day_balance или log_meal сообщает, что норма \
@@ -111,6 +115,10 @@ ACTIVITY_FIELDS = (
     "bmrCalories", "averageHR", "maxHR", "averageSpeed", "elevationGain", "avgPower", "steps",
     "aerobicTrainingEffect", "anaerobicTrainingEffect", "vO2MaxValue",
 )  # fmt: skip
+Section = Literal[
+    "activities", "calories", "food", "nutrients", "supplements", "steps", "sleep", "heart", "water", "weight",
+    "fitness",
+]  # fmt: skip
 PARENT_CAN = "видит дневник, съеденное и остаток, может записать и исправить еду, задаёт норму"
 
 
@@ -164,6 +172,10 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         result = balance.day_balance(db, user, day)
         # В детском профиле расход по часам не участвует, поэтому и время их обновления ни к чему.
         return result if user["parent_id"] else {**result, "garmin_updated_at": iso(user["last_sync_at"])}
+
+    def check_order(start: date, end: date) -> None:
+        if end < start:
+            raise ToolError("Конец периода раньше начала")
 
     def check_range(start: date, end: date, limit: int) -> None:
         if not 0 <= (end - start).days < limit:
@@ -462,14 +474,59 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         return day_result(user, day or balance.today(user))
 
     @mcp.tool(annotations=READ)
+    def get_totals(
+        sections: Annotated[list[Section], Field(min_length=1, description="Только то, о чём спросил человек")],
+        start: Annotated[date | None, Field(description="Первый день. Пусто — с самой первой записи")] = None,
+        end: Annotated[date | None, Field(description="Последний день. Пусто — по сегодня")] = None,
+        group_by: Annotated[
+            Literal["week", "month", "year"] | None,
+            Field(description="Добавить такой же итог за каждую неделю (с понедельника), месяц или год"),
+        ] = None,
+        child: Child = None,
+    ) -> dict[str, Any]:
+        """Готовые итоги и средние за период любой длины, хоть за всё время. Для «сколько всего» и «в среднем».
+
+        Сам ничего не складывай и период на части не дели: для разбивки есть group_by. Список тренировок даёт
+        get_activities, еду по дням — get_food_diary, баланс по дням и настоящий расход — get_period_summary.
+        activities — число, километры, общее время и время в движении, набор высоты, калории, темп, пульс. running в
+        by_sport — весь бег вместе с дорожкой и трейлом, состав в types.
+        calories — расход (активные калории с поправкой active_factor, как в балансе), отдельно числа часов и
+        баланс с едой. food — калории и БЖУ. nutrients — витамины и минералы в среднем за день, как в
+        get_nutrient_report. supplements — сколько добавок принято. steps — шаги, километры, этажи, минуты
+        интенсивности. sleep — сон в среднем за ночь. heart — пульс покоя, HRV, стресс, Body Battery. water — вода.
+        weight — вес и его изменение. fitness — VO2max и фитнес-возраст.
+        days — за сколько дней есть данные, average_per_day считается по ним. Если их намного меньше, чем дней в
+        периоде, скажи об этом. Время — часы:минуты или часы:минуты:секунды. today_not_included — где сегодняшний
+        незаконченный день не учтён.
+        """
+        user = person(child)
+        if child and (extra := [s for s in sections if s not in totals.CHILD_SECTIONS]):
+            raise ToolError(f"О ребёнке доступны только {', '.join(totals.CHILD_SECTIONS)}, а не {', '.join(extra)}")
+        if user["parent_id"] and "calories" in sections:
+            raise ToolError("В детском профиле нет расхода и дефицита. Съеденное смотри в food")
+        now = balance.today(user)
+        end = end or now
+        if start:
+            check_order(start, end)
+            if start > now:
+                raise ToolError("Этот период ещё не наступил")
+        try:
+            return totals.totals(db, user, sections, start, end, group_by)
+        except totals.TooLong as e:
+            raise ToolError(str(e)) from e
+
+    @mcp.tool(annotations=READ)
     def get_period_summary(start: Day, end: Day, child: Child = None) -> dict[str, Any]:
-        """Баланс, питание и вес за период до 180 дней. Сегодняшний незаконченный день не учитывается.
+        """Баланс и вес по дням и оценка настоящего расхода. Сегодняшний незаконченный день не учитывается.
+
+        Длина периода не ограничена, но daily — строки по дням — есть только до 180 дней. Просто итоги и средние,
+        разбивка по месяцам и остальные показатели — в get_totals.
 
         real_spend_estimate показывает настоящий расход по весу и дневнику и предлагает поправку к активным
         калориям Garmin или, без часов, новую дневную норму. Предложи её человеку, а менять через set_targets можно
         только с его согласия.
         """
-        check_range(start, end, 180)
+        check_order(start, end)
         user = person(child)
         if start >= balance.today(user):
             raise ToolError("В периоде нет ни одного законченного дня")
@@ -483,7 +540,7 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
     ) -> dict[str, Any]:
         """Каких витаминов и минералов хватает, а каких нет: в среднем за день, из еды и добавок, рядом с нормой.
 
-        Для вопросов «чего мне не хватает». Период до 92 дней; сегодня считается, только если спросить один этот день.
+        Для вопросов «чего мне не хватает». Период любой длины; сегодня считается, только если спросить один этот день.
         summary: enough — норма набрана; low — меньше нормы, сначала самое низкое; not_enough_data — в записях о еде
         вещество почти не указано, вывод делать нельзя; above_limit — выше безопасного предела; left_for_today — ещё не
         набрано сегодня. food_data_share — для какой доли калорий вещество известно. limit_applies_to: supplements —
@@ -500,7 +557,7 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
                 raise ToolError("Укажи start")
             start, end = now - timedelta(days=7), now - timedelta(days=1)
         end = end or start
-        check_range(start, end, 92)
+        check_order(start, end)
         if start > now or (start == now and end > now):
             raise ToolError("Этот период ещё не наступил")
         return micronutrients.report(db, user, start, end)
@@ -635,7 +692,7 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
 
     @mcp.tool(annotations=READ)
     def get_health_data(kind: Kind, start: Day, end: Day) -> dict[str, Any]:
-        """Данные Garmin по дням.
+        """Данные Garmin по дням. Итоги и средние за период любой длины — в get_totals.
 
         Сначала бери summary: шаги, калории, пульс, стресс, Body Battery, вода, дыхание.
         По дням, до 92 дней: sleep — сон; hrv — вариабельность пульса; weight — вес, в том числе записанный в чате;
@@ -673,8 +730,10 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         end: Day,
         activity_id: Annotated[int | None, Field(description="Одна тренировка со всеми полями и планом")] = None,
     ) -> dict[str, Any]:
-        """Все тренировки за период до 366 дней, сначала новые. Их калории уже входят в активные калории дня.
+        """Список тренировок по одной за период до 366 дней, сначала новые.
 
+        Их калории уже входят в активные калории дня.
+        Нужны только итоги, по месяцам или больше чем за год, — вызови get_totals, список для этого не нужен.
         Список полный, сколько бы их ни было: дробить год на части не нужно, за несколько лет вызывай по году.
         rows — тренировки, значения в том же порядке, что columns; null — Garmin поля не дал.
         count и by_type — готовые итоги за период: число, метры, секунды и калории. Бери их, сам не складывай.

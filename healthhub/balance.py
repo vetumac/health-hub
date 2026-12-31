@@ -132,9 +132,14 @@ def _burned(db: Database, user_id: str, day: date, target: dict[str, Any], in_pr
     """Расход за день: по часам Garmin, а без них по дневной норме, которую задал человек."""
     iso = day.isoformat()
     calories = _calories(db.daily(user_id, "summary", iso, iso).get(iso))
-    active, resting, basis = calories.get("burnedActive"), calories.get("burnedResting"), "reported"
+    resting, basis = calories.get("burnedResting"), "reported"
     if in_progress:
         resting, basis = full_day_resting(db, user_id, day, resting)
+    return burned_from(calories, resting, basis, target)
+
+
+def burned_from(calories: dict[str, Any], resting: float | None, basis: str, target: dict[str, Any]) -> dict[str, Any]:
+    active = calories.get("burnedActive")
     if resting is not None:
         return {
             "source": "garmin",
@@ -185,12 +190,27 @@ def slope(points: list[tuple[float, float]]) -> float:
     return sum((x - mx) * (y - my) for x, y in points) / spread if spread else 0.0
 
 
+DAILY_ROWS = 180  # в более длинном периоде строки по дням не помещаются в ответ, остаётся только итог
+
+
+def _first_day(db: Database, user_id: str) -> date | None:
+    row = db.one("SELECT MIN(day) AS day FROM (SELECT day FROM meals WHERE user_id = ?1 "
+                 "UNION ALL SELECT day FROM garmin_daily WHERE user_id = ?1)", user_id)  # fmt: skip
+    return date.fromisoformat(row["day"]) if row and row["day"] else None
+
+
 def period(db: Database, user: dict[str, Any], start: date, end: date) -> dict[str, Any]:
     end = min(end, today(user) - timedelta(days=1))  # незаконченный день исказил бы средние
+    if (end - start).days >= DAILY_ROWS:
+        start = min(end, max(start, _first_day(db, user["id"]) or end))  # до первой записи считать нечего
+    long = (end - start).days >= DAILY_ROWS
     days = [start + timedelta(days=i) for i in range((end - start).days + 1)]
     balances = [day_balance(db, user, d) for d in days]
     if user["parent_id"]:
-        return _child_period(user, start, end, balances)
+        out = _child_period(user, start, end, balances)
+        if long:
+            del out["daily"]
+        return out
     full = [b for b in balances if b["meals"] and "balance_kcal" in b]
     kilos = weights(db, user["id"], str(start), str(end))
     out: dict[str, Any] = {
@@ -212,6 +232,8 @@ def period(db: Database, user: dict[str, Any], start: date, end: date) -> dict[s
         points = [((date.fromisoformat(d) - start).days, kg) for d, kg in kilos.items()]
         out["weight_trend_kg_per_week"] = round(slope(points) * 7, 2)
     out["real_spend_estimate"] = _estimate_spend(days, balances, kilos, start)
+    if long:
+        del out["daily"]
     return out
 
 
