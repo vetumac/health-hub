@@ -52,6 +52,8 @@ def test_same_name_batches_stay_apart(hub, me):
     old = hub.call(me, "save_dish", **{**RAGU, "cooked_on": BEFORE})["dish"]
     new = hub.call(me, "save_dish", **{**RAGU, "request_id": "b2", "items": [POTATO]})["dish"]
     assert [d["id"] for d in hub.call(me, "find_dishes", query="РАГУ")["batches"]] == [new["id"], old["id"]]
+    cut = hub.call(me, "find_dishes", limit=1)
+    assert len(cut["batches"]) == 1 and cut["more"] and "more" not in hub.call(me, "find_dishes", limit=2)
     assert eat(hub, me, old, "p1", grams=200)["meal"]["kcal"] == 196
     assert hub.call(me, "find_dishes")["batches"][0]["left"]["share"] == 1
     with pytest.raises(AssertionError, match="уже сохранено"):

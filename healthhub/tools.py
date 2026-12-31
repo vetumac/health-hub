@@ -118,6 +118,24 @@ def iso(moment: float | None) -> str | None:
     return datetime.fromtimestamp(moment, UTC).isoformat(timespec="minutes") if moment else None
 
 
+def activity_table(activities: list[dict[str, Any]]) -> dict[str, Any]:
+    """Тренировки таблицей: названия полей не повторяются в каждой строке, и год помещается в один ответ."""
+    found = [{**a, "type": (a.get("activityType") or {}).get("typeKey")} for a in activities]
+    columns = [c for c in ("type", *ACTIVITY_FIELDS) if any(a.get(c) is not None for a in found)]
+    by_type: dict[str, dict[str, float]] = {}
+    for a in found:
+        total = by_type.setdefault(a["type"] or "unknown", {"count": 0, "distance": 0, "duration": 0, "calories": 0})
+        total["count"] += 1
+        for field in ("distance", "duration", "calories"):
+            total[field] += a.get(field) or 0
+    return {
+        "count": len(found),
+        "by_type": {t: {k: round(v) for k, v in total.items()} for t, total in by_type.items()},
+        "columns": columns,
+        "rows": [[round(v, 3) if isinstance(v := a.get(c), float) else v for c in columns] for a in found],
+    }
+
+
 def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Sync, archives: Archives) -> None:
     def me() -> dict[str, Any]:
         token = get_access_token()
@@ -262,8 +280,12 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         limit: Annotated[int, Field(ge=1, le=50)] = 10,
         child: Child = None,
     ) -> dict[str, Any]:
-        """Найти прошлые записи о еде, например чтобы записать привычное блюдо ещё раз."""
-        return {"meals": nutrition.find(db, person(child)["id"], query, limit)}
+        """Найти прошлые записи о еде, например чтобы записать привычное блюдо ещё раз.
+
+        more — подошло больше, чем показано: уточни query или увеличь limit.
+        """
+        found = nutrition.find(db, person(child)["id"], query, limit + 1)
+        return {"meals": found[:limit], **({"more": True} if len(found) > limit else {})}
 
     @mcp.tool(annotations=READ)
     def get_food_diary(
@@ -293,7 +315,8 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         """Найти сохранённые блюда: regular — постоянные, batches — готовки, сначала новые, с остатком в left.
 
         Числа блюда относятся ко всему weight_g, рядом есть per_100g. Если по словам ничего нет, вызови без query:
-        человек мог назвать блюдо иначе. left считается по записям человека, без учёта того, что съели другие.
+        человек мог назвать блюдо иначе. more — подошло больше, чем показано: уточни query или увеличь limit.
+        left считается по записям человека, без учёта того, что съели другие.
         """
         return dishes.find(db, me(), query, include_finished, limit)
 
@@ -650,7 +673,12 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         end: Day,
         activity_id: Annotated[int | None, Field(description="Одна тренировка со всеми полями и планом")] = None,
     ) -> dict[str, Any]:
-        """Тренировки за период до 366 дней. Их калории уже входят в активные калории дня."""
+        """Все тренировки за период до 366 дней, сначала новые. Их калории уже входят в активные калории дня.
+
+        Список полный, сколько бы их ни было: дробить год на части не нужно, за несколько лет вызывай по году.
+        rows — тренировки, значения в том же порядке, что columns; null — Garmin поля не дал.
+        count и by_type — готовые итоги за период: число, метры, секунды и калории. Бери их, сам не складывай.
+        """
         user = me()
         if activity_id is not None:
             row = db.one("SELECT payload FROM activities WHERE user_id = ? AND id = ?", user["id"], activity_id)
@@ -664,13 +692,10 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
             }  # fmt: skip
             return {"activity": json.loads(row["payload"]), **extra}
         check_range(start, end, 366)
-        out = []
-        for row in db.all("SELECT payload FROM activities WHERE user_id = ? AND day BETWEEN ? AND ? "
-                          "ORDER BY day DESC LIMIT 200", user["id"], str(start), str(end)):  # fmt: skip
-            full = json.loads(row["payload"])
-            brief = {k: full[k] for k in ACTIVITY_FIELDS if full.get(k) is not None}
-            out.append({"type": (full.get("activityType") or {}).get("typeKey"), **brief})
-        return {"activities": out, "limited_to_200": len(out) == 200}
+        rows = db.all("SELECT payload FROM activities WHERE user_id = ? AND day BETWEEN ? AND ? "
+                      "ORDER BY day DESC, payload ->> '$.startTimeLocal' DESC, id DESC",
+                      user["id"], str(start), str(end))  # fmt: skip
+        return activity_table([json.loads(row["payload"]) for row in rows])
 
     @mcp.tool(annotations=WRITE)
     def set_targets(
