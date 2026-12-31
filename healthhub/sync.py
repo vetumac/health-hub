@@ -2,7 +2,7 @@
 
 Как копия догоняет Garmin:
 - история загружается подряд отдельной задачей на человека, в темпе из garmin.py;
-- сводка за три дня читается каждый час, остальные разделы за неделю — утром и вечером;
+- сводка за три дня и последние тренировки читаются каждый час, остальные разделы за неделю — утром и вечером;
 - раз в месяц история перечитывается целиком, так находятся поздние правки и удаления;
 - если сводка дня изменилась, подробные ряды этого дня запрашиваются заново.
 """
@@ -32,7 +32,7 @@ log = logging.getLogger(__name__)
 
 HOURLY = 3600
 AWAKE = range(7, 24)
-DETAIL_HOURS = (10, 22)  # утром готов сон, вечером тренировки
+DETAIL_HOURS = (10, 22)  # утром готов сон, вечером остальное за день
 BACKUP_HOUR = 4
 FLOOR = date(2005, 1, 1)
 PAGE = 40
@@ -159,28 +159,36 @@ class Sync:
 
     # --- свежие данные ---
 
-    async def refresh(self, user_id: str, *, with_activities: bool = False) -> None:
-        """Сводка за три дня одним запросом: часы могли синхронизироваться с опозданием."""
+    async def refresh(self, user_id: str) -> None:
+        """Сводка за три дня и последние тренировки: часы могли синхронизироваться с опозданием."""
         async with self.locks[user_id]:
             user = self.db.user(user_id)
             if user is None:
                 return
             now = today(user)
             await self.store(user_id, "summary", now - timedelta(days=2), now)
-            if with_activities:
-                await self.store_activities(user_id, 0, PAGE)
             self.db.update_user(user_id, last_sync_at=time.time(), garmin_error=None)
+            try:
+                await self.store_activities(user_id, 0, PAGE)
+            except GarminError as e:
+                # Сводка уже получена. Отказ одного списка тренировок не должен её задерживать.
+                if self._stopped(user_id, e):
+                    raise
+                log.warning("Garmin, пользователь %s, тренировки: %s", user_id, e)
+            else:
+                self.db.update_user(user_id, last_activities_at=time.time())
 
     async def details(self, user_id: str, *, evening: bool = False) -> None:
-        """Остальные разделы за неделю и последние тренировки."""
+        """Остальные разделы за неделю. Тренировки приходят каждый час вместе со сводкой."""
         async with self.locks[user_id]:
             user = self.db.user(user_id)
             if user is None:
                 return
             now = today(user)
             week = now - timedelta(days=6)
-            jobs: list[Callable[[], Awaitable[Any]]] = [lambda: self.store_activities(user_id, 0, PAGE)]
-            jobs += [partial(self.store, user_id, kind, week, now) for kind in (EVENING if evening else MORNING)]
+            jobs: list[Callable[[], Awaitable[Any]]] = [
+                partial(self.store, user_id, kind, week, now) for kind in (EVENING if evening else MORNING)
+            ]
             if evening:
                 jobs += [partial(self._probe_recent, user_id, kind, now) for kind in PROBED]
                 jobs.append(lambda: self._snapshots(user_id, now))

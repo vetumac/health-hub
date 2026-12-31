@@ -774,14 +774,16 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
         user = me()
         if not user["garmin_key"]:
             raise ToolError("Garmin не подключён, обновлять нечего. Дневник питания работает и без него")
-        if time.time() - user["last_sync_at"] < 600:
+        started = time.time()
+        if started - min(user["last_sync_at"], user["last_activities_at"]) < 600:
             note = "Данные обновлялись меньше 10 минут назад"
         else:
             try:
-                await sync.refresh(user["id"], with_activities=True)
+                await sync.refresh(user["id"])
             except GarminError as e:
                 raise ToolError(str(e)) from e
-            note = "Обновлено"
+            fresh = me()["last_activities_at"] >= started
+            note = "Обновлено" if fresh else "Сводка обновлена, но список тренировок Garmin не отдал. Повторите позже"
         user = me()
         return {"note": note, "day": day_result(user, balance.today(user))}
 
@@ -798,7 +800,8 @@ def register(mcp: MCPServer, config: Config, db: Database, auth: Auth, sync: Syn
             **({"child_profile": {"parent": family.parent_email(db, user), "parent_can": PARENT_CAN}}
                if user["parent_id"] else {}),
             "children": [c["email"] for c in family.children(db, user["id"])],
-            "garmin": {"connected": True, "updated_at": iso(user["last_sync_at"]), "error": user["garmin_error"],
+            "garmin": {"connected": True, "updated_at": iso(user["last_sync_at"]),
+                       "activities_updated_at": iso(user["last_activities_at"]), "error": user["garmin_error"],
                        **garmin_history(user["id"])}
             if user["garmin_key"] else {"connected": False, "note": "Не обязателен: дневник питания работает и так"},
             "garmin_archive": archives.status(user["id"]),

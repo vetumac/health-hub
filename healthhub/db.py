@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS users (
   budget_day TEXT,
   budget_used INTEGER NOT NULL DEFAULT 0,
   last_sync_at REAL NOT NULL DEFAULT 0,
+  last_activities_at REAL NOT NULL DEFAULT 0,
   last_detail_slot TEXT,
   last_backup_day TEXT,
   last_backup_at REAL,
@@ -234,6 +235,7 @@ class Database:
             ("meals", "created_at", "REAL"),
             ("users", "parent_id", "TEXT REFERENCES users(id) ON DELETE SET NULL"),
             ("targets", "norm_kcal", "REAL"),
+            ("users", "last_activities_at", "REAL NOT NULL DEFAULT 0"),
         ):
             self._add_column(*column)
         if self._conn.execute("PRAGMA user_version").fetchone()[0] < 1:

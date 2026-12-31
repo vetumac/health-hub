@@ -20,7 +20,7 @@ from .db import NO_CEILING, Database
 TOKEN_PATH = "/personalapitoken-service/personal-api/personal-api-key/token"
 KEY_PAGE = "https://connect.garmin.com/app/settings/personalApiToken"
 MAX_FILE = 64 * 1024 * 1024
-RESERVE = 40  # столько запросов в день держим для свежих данных, если Garmin ограничил сутки
+RESERVE = 60  # столько запросов в день держим для свежих данных, если Garmin ограничил сутки
 MIN_BUDGET = RESERVE + 5
 SHORT_PAUSE = 45  # такую паузу ждём на месте, секунд
 SLOWEST = 10.0  # реже одного запроса в десять секунд темп не опускаем
